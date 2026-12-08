@@ -53,6 +53,11 @@ def gn_arguments(target, pointer_compression, source):
     else:
         reason = "Upstream ARM64 builtins profiles require the V8 sandbox."
     text = "\n".join((configs / name).read_text() for name in names)
+    if enabled:
+        text += (
+            "\n# Use PartitionAlloc internally without interposing the embedder's allocator.\n"
+            "use_allocator_shim = false\n"
+        )
     return text + (
         f"\nv8_enable_pointer_compression = {pc}\n"
         f"v8_enable_pointer_compression_shared_cage = {pc}\n"
@@ -77,6 +82,8 @@ def validate_gn(arguments, target, pointer_compression):
         "v8_enable_pointer_compression": enabled, "v8_enable_pointer_compression_shared_cage": enabled,
         "v8_enable_static_roots": enabled,
     }
+    if enabled:
+        required["use_allocator_shim"] = False
     for name, value in required.items():
         if effective.get(name, "").strip() != str(value).lower():
             raise ValueError(f"{target}: expected {name} = {str(value).lower()} in GN arguments")

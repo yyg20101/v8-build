@@ -130,6 +130,6 @@ Android 的消费链接使用 NDK `30.0.16248370` 和 API 24。CI 检查 `arm64-
 
 Magma profile 禁用 V8 沙箱、ThinLTO、Chromium 私有 libc++、ICU、Temporal 与 Rust，保留 unwind tables、JIT 和 Wasm。GN 的 `use_custom_libcxx` 已弃用，仍显式指定为 `false`。上游的 ARM64 builtins PGO profile 要求启用沙箱。ARM32 使用锁定源码中可用的 x86 profile，缺少该文件时关闭 builtins PGO。各目标的 `args.gn` 和 `args.full.txt` 记录实际配置。构建保留固定的 gclient 依赖与 hooks，默认编译 `v8_monolith`，可通过 `V8_BUILD_D8=1` 额外编译 `d8`。
 
-Android 的 official 构建需要关闭 Chromium 的资源许可列表生成，才能保留剥离调试信息的设置。PartitionAlloc 拆分仓的提交会指向原始 Chromium 修订，组包验证匹配的源码文件并取回该修订的原始许可证。
+Android 的 official 构建关闭 Chromium 的资源允许列表生成，保留剥离调试信息的设置。指针压缩开启时，V8 保留内部 PartitionAlloc，关闭替换宿主全局分配器的 shim 以适配系统 libc++。组包根据 PartitionAlloc 的拆分提交验证原始 Chromium 修订中的源码与许可证。编译器内建头文件的许可证按实际 Clang 修订取回。
 
 每组 bundle 附带 `prebuilts.lock.json`、逐 ABI 配置头、来源收据、链接证据及关联的许可证原文。下载归档和对应的 `.sha256` 后运行 `sha256sum -c <文件>.sha256`，解压后可用 Magma 的预编译校验器核验。[Magma 校验器](https://github.com/yyg20101/magma/blob/main/tools/verify_v8_prebuilts.py)

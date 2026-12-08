@@ -27,6 +27,8 @@ class MagmaProfileTest(unittest.TestCase):
                         self.assertEqual(effective["v8_enable_pointer_compression"], pc == "1" and target != "android-arm")
                         self.assertIn("v8_enable_builtins_optimization = false", args)
                         self.assertIn("use_custom_libcxx = false", args)
+                        if effective["v8_enable_pointer_compression"]:
+                            self.assertFalse(effective["use_allocator_shim"])
                         if target.startswith("android-"):
                             self.assertIn("android_ndk_api_level = 24", args)
                             self.assertIn("use_ml_inliner = true", args)

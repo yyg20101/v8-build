@@ -162,6 +162,18 @@ def partition_alloc_license(source, component, paths):
     }
 
 
+def clang_resource_license(source, component):
+    version = output(source / component / "Release+Asserts/bin/clang", "--version")
+    match = re.search(r"llvm-project ([0-9a-f]{40})\)", version)
+    if not match:
+        raise ValueError("Compiler resource headers are missing their official LLVM source revision")
+    repository = "https://github.com/llvm/llvm-project"
+    revision = match[1]
+    path = "clang/LICENSE.TXT"
+    original = fetch(f"https://raw.githubusercontent.com/llvm/llvm-project/{revision}/{path}")
+    return original, {"repository": repository, "revision": revision, "licensePath": path}
+
+
 def copy_licenses(source, package, components):
     notices = package / "licenses"
     notices.mkdir()
@@ -184,6 +196,13 @@ def copy_licenses(source, package, components):
         if component == Path("third_party/partition_alloc"):
             original, origin = partition_alloc_license(source, component, paths)
             destination = notices / component / "chromium/LICENSE"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(original)
+            proof[destination.relative_to(package).as_posix()] = file_digest(destination)
+            record["licenseOrigin"] = origin
+        if component == Path("third_party/llvm-build") and not proof:
+            original, origin = clang_resource_license(source, component)
+            destination = notices / component / "LICENSE.TXT"
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(original)
             proof[destination.relative_to(package).as_posix()] = file_digest(destination)
