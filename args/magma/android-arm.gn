@@ -1,0 +1,3 @@
+target_cpu = "arm"
+is_high_end_android = false
+optimize_for_size = true

@@ -1,0 +1,6 @@
+# The preceding common.gn supplies the shared production settings.
+target_os = "android"
+default_min_sdk_version = 24
+android_ndk_api_level = 24
+use_ml_inliner = true
+v8_android_log_stdout = false

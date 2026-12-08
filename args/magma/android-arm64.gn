@@ -1,0 +1,2 @@
+target_cpu = "arm64"
+# The profile builder appends the pointer compression, cage and static roots settings.

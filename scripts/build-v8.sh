@@ -20,7 +20,14 @@ case "$target" in
     ;;
 esac
 
-jobs=${V8_BUILD_JOBS:-4}
+jobs=${V8_BUILD_JOBS:-}
+if [[ -z "$jobs" ]]; then
+  if [[ "$(uname -s)" == Linux ]]; then
+    jobs=$(nproc)
+  else
+    jobs=4
+  fi
+fi
 if [[ ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
   echo "V8_BUILD_JOBS must be a positive integer." >&2
   exit 1
@@ -84,7 +91,12 @@ fi
 
 out="out/$target"
 mkdir -p "$out"
-case "$target" in
+if [[ "$profile" == magma ]]; then
+  # Keep the pinned gclient dependency graph and runhooks for GN generation.
+  (cd "$scratch" && gclient revinfo --actual) > "$out/dependency-revisions.txt"
+  python3 "$root/scripts/magma_config.py" args "$target" "$pointer_compression" "$PWD" > "$out/args.gn"
+else
+  case "$target" in
   android-*)
     cp "$root/args/android.gn" "$out/args.gn"
     printf 'target_cpu = "%s"\n' "${target#android-}" >> "$out/args.gn"
@@ -117,11 +129,16 @@ case "$target" in
       linux-arm) printf 'arm_float_abi = "hard"\n' >> "$out/args.gn" ;;
     esac
     ;;
-esac
+  esac
+fi
 if [[ "${V8_USE_SCCACHE:-0}" == 1 ]]; then
   printf '\ncc_wrapper = "sccache"\n' >> "$out/args.gn"
 fi
 v8_gn gen "$out" --fail-on-unused-args
+if [[ "$profile" == magma ]]; then
+  v8_gn args "$out" --list > "$out/args.full.txt"
+  python3 "$root/scripts/magma_config.py" check "$target" "$pointer_compression" "$out/args.full.txt"
+fi
 
 # Generate the public ABI header separately. V8's gc-info.cc checks
 # CPPGC_ENABLE_OBJECT_SECTION_GCINFO before any header is included, so the
@@ -133,11 +150,14 @@ printf '\nv8_generate_external_defines_header = true\n' >> "$header_out/args.gn"
 v8_gn gen "$header_out" --fail-on-unused-args
 third_party/ninja/ninja -C "$header_out" gen_v8_gn
 
-link_target=d8
-if [[ "$target" == ios-* ]]; then
-  link_target=obj/v8_hello_world
+if [[ "$profile" == magma && "$build_d8" != 1 ]]; then
+  build_targets=(v8_monolith)
+elif [[ "$target" == ios-* ]]; then
+  build_targets=(obj/v8_hello_world v8_monolith)
+else
+  build_targets=(d8 v8_monolith)
 fi
-third_party/ninja/ninja -C "$out" -j "$jobs" -d keeprsp "$link_target" v8_monolith
+third_party/ninja/ninja -C "$out" -j "$jobs" -d keeprsp "${build_targets[@]}"
 
 if (( $# == 0 )); then
   V8_LOCK_FILE="$lock" "$root/scripts/package-v8.sh" "$scratch"

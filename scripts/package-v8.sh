@@ -10,6 +10,9 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 # shellcheck source=scripts/build-config.sh
 source "$root/scripts/build-config.sh"
 build_root=$(cd -- "$1" && pwd)
+if [[ "$profile" == magma ]]; then
+  exec python3 "$root/scripts/package_magma.py" "$build_root" "$target" "$lock" "$pointer_compression"
+fi
 package_work=$(mktemp -d "$build_root/package.XXXXXXXX")
 trap 'rm -rf -- "$package_work"' EXIT
 
@@ -122,7 +125,8 @@ if [[ "$target" == android-* ]]; then
   fi
   {
     sed '/^-L/d' "$package_work/driver-flags.txt"
-    printf '%s\n' "-Wl,-z,max-page-size=$page_size" -pthread -ldl -llog -landroid -lm
+    printf '%s\n' -Wl,-z,relro "-Wl,-z,max-page-size=$page_size" "-Wl,-z,common-page-size=$page_size" \
+      -pthread -ldl -llog -landroid -lm
   } > "$package/libcxx/android-link.rsp"
   link_libraries=(@libcxx/android-link.rsp)
 elif [[ "$target" == macos-* || "$target" == ios-* ]]; then
@@ -217,13 +221,9 @@ if [[ "$target" == android-* ]]; then
   "$llvm/llvm-readelf" -h -lW lib/libv8-link-test.so > "$package_work/android-link-test.txt"
   grep -E "^[[:space:]]*\[Requesting program interpreter: $interpreter\]$" \
     "$package_work/android-d8.txt"
-  alignment=$(printf '0x0*%x' "$page_size")
-  for elf_report in "$package_work/android-d8.txt" "$package_work/android-link-test.txt"; do
-    grep -E "^[[:space:]]*Machine:[[:space:]]+$machine$" "$elf_report"
-    awk -v align="^$alignment$" \
-      '$1 == "LOAD" { found = 1; if ($NF !~ align) exit 1 } END { if (!found) exit 1 }' "$elf_report"
-  done
-  printf 'Android %s shared-library link and %s KiB ELF alignment passed\n' "$abi" "$((page_size / 1024))"
+  python3 "$root/scripts/check_android_elf.py" "$package_work/android-d8.txt" "$machine" "$page_size" --load-only
+  python3 "$root/scripts/check_android_elf.py" "$package_work/android-link-test.txt" "$machine" "$page_size"
+  printf 'Android %s shared-library link and %s KiB PT_LOAD/GNU_RELRO alignment passed\n' "$abi" "$((page_size / 1024))"
 elif [[ "$target" == ios-* ]]; then
   link_example -o "$package_work/ios-link-test"
   test "$(xcrun lipo -archs "$package_work/ios-link-test")" = "$apple_arch"

@@ -7,6 +7,24 @@ case "$target" in
   *) echo "Unknown V8 build target: $target" >&2; exit 1 ;;
 esac
 
+profile=${V8_PROFILE:-default}
+pointer_compression=${V8_POINTER_COMPRESSION:-1}
+build_d8=${V8_BUILD_D8:-0}
+case "$profile" in
+  default) ;;
+  magma)
+    case "$target" in
+      android-arm64|android-arm|macos-arm64) ;;
+      *) echo "Unsupported Magma SDK target: $target" >&2; exit 1 ;;
+    esac
+    if [[ ! "$pointer_compression" =~ ^[01]$ || ! "$build_d8" =~ ^[01]$ ]]; then
+      echo "V8_POINTER_COMPRESSION and V8_BUILD_D8 must be 0 or 1." >&2
+      exit 1
+    fi
+    ;;
+  *) echo "Unknown V8 profile: $profile" >&2; exit 1 ;;
+esac
+
 config_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 lock=${V8_LOCK_FILE:-"$config_root/versions/default.lock"}
 if [[ "$lock" != /* ]]; then

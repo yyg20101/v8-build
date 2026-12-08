@@ -1,0 +1,6 @@
+target_os = "mac"
+target_cpu = "arm64"
+use_sysroot = false
+use_ml_inliner = false
+# Apple's linker can warn about the optional /usr/local/lib on clean ARM64 hosts.
+fatal_linker_warnings = false

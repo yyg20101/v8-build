@@ -1,8 +1,8 @@
 """Archive the C++ and Rust runtime inputs used by the V8 d8 link."""
 
+import argparse
 import shlex
 import subprocess
-import sys
 from pathlib import Path
 
 
@@ -29,10 +29,25 @@ def apple_archives(out, archives, target, scratch):
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("link_command", type=Path)
+    parser.add_argument("llvm_ar", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("driver_flags", type=Path)
+    parser.add_argument("target")
+    parser.add_argument("--system-runtime", action="store_true")
+    options = parser.parse_args()
     out, link_command, llvm_ar, output, driver_flags_file = (
-        Path(value).resolve() for value in sys.argv[1:6]
+        path.resolve() for path in (options.out, options.link_command, options.llvm_ar,
+                                    options.output, options.driver_flags)
     )
-    target = sys.argv[6]
+    target = options.target
+    if options.system_runtime:
+        if output.exists():
+            raise SystemExit(f"The system runtime package must exclude {output.name}.")
+        driver_flags_file.write_text("")
+        return
     link_args = shlex.split(link_command.read_text())
     response_files = [arg[1:] for arg in link_args if arg.startswith("@") and arg.endswith(".rsp")]
     if len(response_files) != 1:

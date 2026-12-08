@@ -1,0 +1,54 @@
+# Shared production and embedder settings for every Magma target.
+is_official_build = true
+is_debug = false
+is_component_build = false
+dcheck_always_on = false
+init_stack_vars_zero = true
+is_asan = false
+is_cfi = false
+is_clang = true
+clang_use_chrome_plugins = false
+chrome_pgo_phase = 0
+treat_warnings_as_errors = false
+use_thin_lto = false
+strip_debug_info = true
+symbol_level = 0
+exclude_unwind_tables = false
+
+use_custom_libcxx = false
+use_custom_libunwind = false
+use_rtti = false
+use_glib = false
+enable_rust = false
+
+v8_monolithic = true
+v8_monolithic_for_shared_library = true
+v8_use_external_startup_data = false
+v8_use_host_cpu_arm_features = false
+v8_enable_sandbox = false
+v8_enable_i18n_support = false
+v8_enable_temporal_support = false
+
+v8_enable_webassembly = true
+v8_enable_sparkplug = true
+v8_enable_maglev = true
+v8_enable_turbofan = true
+v8_enable_lite_mode = false
+v8_jitless = false
+v8_enable_drumbrake = false
+
+v8_enable_snapshot_compression = true
+v8_enable_cluster_build = true
+
+v8_enable_disassembler = false
+v8_enable_object_print = false
+v8_enable_verify_heap = false
+v8_enable_debugging_features = false
+v8_enable_gdbjit = false
+v8_enable_test_features = false
+v8_enable_fuzztest = false
+v8_enable_maglev_graph_printer = false
+v8_always_enable_maglev_graph_labeller = false
+v8_deprecation_warnings = false
+v8_imminent_deprecation_warnings = false
+v8_logging_level = 0
