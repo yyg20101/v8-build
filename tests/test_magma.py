@@ -6,6 +6,8 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
 from assemble_magma_bundle import NOTICE, assemble, header_tree, verify_bundle
 from check_android_elf import check_elf
 from magma_config import DEPOT_REPOSITORY, ROOT, TARGETS, V8_REPOSITORY, gn_arguments, matrix, validate_gn
