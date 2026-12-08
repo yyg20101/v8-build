@@ -1,0 +1,35 @@
+name: Restore the C++ compiler cache
+description: Reuse sccache objects across V8 revisions for one build target
+
+inputs:
+  target:
+    description: Build target
+    required: true
+  lock_hash:
+    description: Digest of the exact version lock
+    required: true
+
+outputs:
+  enabled:
+    description: Whether sccache was installed successfully
+    value: ${{ steps.setup.outcome == 'success' }}
+
+runs:
+  using: composite
+  steps:
+    - name: Restore C++ objects
+      continue-on-error: true
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/v8-sccache
+        key: v8-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ inputs.lock_hash }}
+        restore-keys: |
+          v8-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-
+    - name: Install sccache
+      id: setup
+      continue-on-error: true
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      env:
+        SCCACHE_DIR: ${{ runner.temp }}/v8-sccache
+      with:
+        version: v0.21.0

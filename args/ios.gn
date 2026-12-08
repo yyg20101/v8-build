@@ -1,0 +1,17 @@
+target_os = "ios"
+use_blink = false
+ios_enable_code_signing = false
+is_debug = false
+is_component_build = false
+dcheck_always_on = false
+symbol_level = 0
+use_thin_lto = false
+# V8's JIT-less ARM64 builtins leave an unused label in this stable version.
+treat_warnings_as_errors = false
+
+use_custom_libcxx = false
+v8_enable_lite_mode = true
+v8_enable_pointer_compression = false
+v8_monolithic = true
+v8_use_external_startup_data = false
+icu_use_data_file = false

@@ -1,0 +1,324 @@
+name: Build and test a V8 target
+run-name: Build and test ${{ inputs.target }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Build target to retry
+        type: string
+        required: true
+      version_lock:
+        description: V8 version, V8 commit and depot_tools commit
+        type: string
+        required: true
+      compiled_cache:
+        description: Exact compiled cache key for a packaging retry
+        type: string
+        required: false
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        required: true
+      version_lock:
+        type: string
+        required: true
+    outputs:
+      version:
+        value: ${{
+          jobs.build.outputs.version || jobs.windows.outputs.version }}
+      revision:
+        value: ${{
+          jobs.build.outputs.revision || jobs.windows.outputs.revision }}
+      package:
+        value: ${{
+          jobs.build.outputs.package || jobs.windows.outputs.package }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{
+      !startsWith(inputs.target, 'windows-') }}
+    name: Build and test on Linux or macOS
+    runs-on: >-
+      ${{
+        inputs.target == 'macos-x64' && 'macos-26-intel' ||
+        (startsWith(inputs.target, 'macos-') || startsWith(inputs.target, 'ios-')) && 'macos-26' ||
+        'ubuntu-24.04'
+      }}
+    timeout-minutes: ${{ (startsWith(inputs.target, 'macos-') || startsWith(inputs.target, 'ios-')) && 300 || 150 }}
+    env:
+      V8_TARGET: ${{ inputs.target }}
+      SCCACHE_CACHE_SIZE: 512M
+      SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      revision: ${{ steps.package.outputs.revision }}
+      package: ${{ steps.package.outputs.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select pinned source and tools
+        id: pin
+        env:
+          LOCK: ${{ inputs.version_lock }}
+        run: |
+          lock="$RUNNER_TEMP/v8-version.lock"
+          printf '%s\n' "$LOCK" > "$lock"
+          printf 'V8_LOCK_FILE=%s\n' "$lock" >> "$GITHUB_ENV"
+          hash=$(shasum -a 256 "$lock")
+          printf 'hash=%s\n' "${hash%% *}" >> "$GITHUB_OUTPUT"
+          printf 'args=args/%s.gn\n' "${V8_TARGET%%-*}" >> "$GITHUB_OUTPUT"
+
+      - name: Select Xcode 26.6
+        id: xcode
+        if: runner.os == 'macOS'
+        run: |
+          export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          xcodebuild -version
+          printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          printf 'V8_BUILD_JOBS=%s\n' "${{ runner.arch == 'ARM64' && '2' || '4' }}" >> "$GITHUB_ENV"
+          printf 'build=%s\n' "$(xcodebuild -version | awk '/Build version/ { print $3 }')" >> "$GITHUB_OUTPUT"
+          df -h "$RUNNER_TEMP"
+
+      - name: Install build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          packages=(build-essential libglib2.0-dev pkg-config xz-utils)
+          case "$V8_TARGET" in
+            linux-x86) packages+=(g++-multilib) ;;
+            linux-arm) packages+=(g++-multilib qemu-user libc6-armhf-cross libgcc-s1-armhf-cross) ;;
+          esac
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          df -h "$RUNNER_TEMP"
+
+      - name: Restore compiled V8
+        id: compiled
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/v8-work
+          key: >-
+            ${{ inputs.compiled_cache ||
+              format('v8-{0}-{1}-{2}-{3}-{4}-{5}', runner.os, runner.arch, inputs.target,
+                steps.xcode.outputs.build, steps.pin.outputs.hash,
+                hashFiles(steps.pin.outputs.args, 'scripts/build-v8.sh', 'scripts/build-config.sh')) }}
+
+      - name: Check the requested compiled cache
+        if: inputs.compiled_cache && steps.compiled.outputs.cache-hit != 'true'
+        run: |
+          echo "The requested compiled cache is unavailable." >&2
+          exit 1
+
+      - name: Restore the C++ compiler cache
+        id: compiler-cache
+        if: steps.compiled.outputs.cache-hit != 'true'
+        uses: ./.github/actions/compiler-cache
+        with:
+          target: ${{ inputs.target }}
+          lock_hash: ${{ steps.pin.outputs.hash }}
+
+      - name: Compile d8 and v8_monolith
+        id: compile
+        if: steps.compiled.outputs.cache-hit != 'true'
+        env:
+          SCCACHE_DIR: ${{ runner.temp }}/v8-sccache
+          V8_USE_SCCACHE: ${{ steps.compiler-cache.outputs.enabled == 'true' && '1' || '0' }}
+        run: scripts/build-v8.sh --compile-only "$RUNNER_TEMP/v8-work"
+
+      - name: Package and smoke-test the release
+        id: package
+        run: scripts/package-v8.sh "$RUNNER_TEMP/v8-work"
+
+      - name: Upload the SDK package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: >-
+            ${{ inputs.target == 'linux-arm64' && format('candidate-{0}', steps.package.outputs.package) ||
+              steps.package.outputs.package }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ inputs.target == 'linux-arm64' && 7 || 30 }}
+
+      - name: Cache the compiled workspace for a packaging retry
+        if: failure() && steps.compile.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/v8-work
+          key: ${{ steps.compiled.outputs.cache-primary-key }}
+
+  verify-linux-arm64:
+    name: Verify on Linux ARM64
+    needs: build
+    if: inputs.target == 'linux-arm64'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate-${{ needs.build.outputs.package }}
+          path: dist
+      - name: Test d8 and the C++ example natively
+        env:
+          PACKAGE: ${{ needs.build.outputs.package }}
+          LOCK: ${{ inputs.version_lock }}
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          sdk="$RUNNER_TEMP/$PACKAGE"
+          tar -xzf "dist/$PACKAGE.tar.gz" -C "$RUNNER_TEMP"
+          install -m 755 dist/hello-world-test "$sdk/bin/hello-world"
+          read -r version _ <<< "$LOCK"
+          cd "$sdk"
+          "$GITHUB_WORKSPACE/scripts/smoke-test-v8.sh" "$version"
+      - name: Upload the verified release package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.build.outputs.package }}
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  windows:
+    name: Build and test on Windows
+    if: startsWith(inputs.target, 'windows-')
+    runs-on: windows-2025
+    timeout-minutes: 240
+    env:
+      V8_TARGET: ${{ inputs.target }}
+      SCCACHE_CACHE_SIZE: 512M
+      SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      revision: ${{ steps.package.outputs.revision }}
+      package: ${{ steps.package.outputs.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select pinned source and tools
+        id: pin
+        env:
+          LOCK: ${{ inputs.version_lock }}
+        run: |
+          if (!$env:LOCK) { throw 'Windows targets require a V8 version lock.' }
+          $lock = Join-Path $env:RUNNER_TEMP 'v8-version.lock'
+          [IO.File]::WriteAllText($lock, "$env:LOCK`n")
+          "V8_LOCK_FILE=$lock" >> $env:GITHUB_ENV
+          $hash = (Get-FileHash $lock -Algorithm SHA256).Hash.ToLowerInvariant()
+          "hash=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Install the Windows SDK
+        id: sdk
+        run: ./scripts/install-windows-sdk.ps1
+
+      - name: Restore compiled V8
+        id: compiled
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/v8-windows
+          key: >-
+            ${{ inputs.compiled_cache ||
+              format('v8-Windows-{0}-{1}-{2}-{3}-{4}', runner.arch, inputs.target,
+                steps.sdk.outputs.toolchain, steps.pin.outputs.hash,
+                hashFiles('args/windows.gn', 'scripts/build_windows.py', 'scripts/install-windows-sdk.ps1')) }}
+
+      - name: Check the requested compiled cache
+        if: inputs.compiled_cache && steps.compiled.outputs.cache-hit != 'true'
+        run: throw 'The requested compiled cache is unavailable.'
+
+      - name: Restore the C++ compiler cache
+        id: compiler-cache
+        # clang-cl assembler output flags can be misread by sccache on ARM64.
+        if: inputs.target != 'windows-arm64' && steps.compiled.outputs.cache-hit != 'true'
+        uses: ./.github/actions/compiler-cache
+        with:
+          target: ${{ inputs.target }}
+          lock_hash: ${{ steps.pin.outputs.hash }}
+
+      - name: Compile d8 and v8_monolith
+        id: compile
+        if: steps.compiled.outputs.cache-hit != 'true'
+        env:
+          SCCACHE_DIR: ${{ runner.temp }}/v8-sccache
+          V8_USE_SCCACHE: ${{ steps.compiler-cache.outputs.enabled == 'true' && '1' || '0' }}
+        run: python scripts/build_windows.py (Join-Path $env:RUNNER_TEMP 'v8-windows')
+
+      - name: Package and smoke-test the release
+        id: package
+        run: python scripts/package_windows.py package (Join-Path $env:RUNNER_TEMP 'v8-windows')
+
+      - name: Upload the verified release package
+        if: inputs.target != 'windows-arm64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.package }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Upload the ARM64 package for native testing
+        if: inputs.target == 'windows-arm64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-${{ steps.package.outputs.package }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Cache the compiled workspace for a packaging retry
+        if: failure() && steps.compile.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/v8-windows
+          key: ${{ steps.compiled.outputs.cache-primary-key }}
+
+  verify-windows-arm64:
+    name: Verify on Windows ARM64
+    needs: windows
+    if: inputs.target == 'windows-arm64'
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    env:
+      V8_TARGET: ${{ inputs.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: candidate-${{ needs.windows.outputs.package }}
+          path: dist
+      - name: Test d8 and the C++ example natively
+        env:
+          LOCK: ${{ inputs.version_lock }}
+        run: |
+          $env:V8_LOCK_FILE = Join-Path $env:RUNNER_TEMP 'v8-version.lock'
+          [IO.File]::WriteAllText($env:V8_LOCK_FILE, "$env:LOCK`n")
+          python scripts/package_windows.py verify
+      - name: Upload the verified release package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.windows.outputs.package }}
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

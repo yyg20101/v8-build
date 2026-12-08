@@ -1,0 +1,51 @@
+name: Check build and release scripts
+
+on:
+  pull_request:
+    paths: ['.github/**', 'args/**', 'scripts/**', 'tests/**', 'versions/**']
+  push:
+    branches: [main]
+    paths: ['.github/**', 'args/**', 'scripts/**', 'tests/**', 'versions/**']
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check version selection and release recovery
+        env:
+          PYTHONPATH: scripts
+        run: python3 -m unittest discover -s tests
+      - name: Check shell script syntax
+        run: |
+          for script in scripts/*.sh; do
+            bash -n "$script"
+          done
+      - name: Check GitHub Actions workflows
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color
+      - name: Set up the C++ cache
+        id: compiler-cache
+        uses: ./.github/actions/compiler-cache
+        with:
+          target: ci-clang
+          lock_hash: ${{ github.sha }}
+      - name: Verify a compiler cache hit
+        env:
+          SCCACHE_DIR: ${{ runner.temp }}/v8-sccache
+          CACHE_ENABLED: ${{ steps.compiler-cache.outputs.enabled }}
+        run: |
+          test "$CACHE_ENABLED" = true
+          cd "$RUNNER_TEMP"
+          printf 'int cache_probe() { return 42; }\n' > cache-probe.cc
+          sccache clang++ -c cache-probe.cc -o cache-probe.o
+          sccache --zero-stats
+          rm -- cache-probe.o
+          sccache clang++ -c cache-probe.cc -o cache-probe.o
+          sccache --show-stats --stats-format json |
+            jq -e '.stats.cache_hits.counts["C/C++"] == 1'
