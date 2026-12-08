@@ -4,3 +4,6 @@ default_min_sdk_version = 24
 android_ndk_api_level = 24
 use_ml_inliner = true
 v8_android_log_stdout = false
+# V8 does not package Chromium resources. Official Android builds otherwise
+# enable resource discovery, which requires unstripped debug data.
+enable_resource_allowlist_generation = false

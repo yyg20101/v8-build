@@ -1,5 +1,6 @@
 """Trace shipped V8 objects and collect their upstream license files."""
 
+from base64 import b64decode
 from collections import defaultdict
 from functools import cache
 import hashlib
@@ -8,6 +9,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+
+from v8_version import fetch
 
 
 LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT")
@@ -127,9 +130,36 @@ def license_files(source, component, paths):
         if directory.is_dir() for path in directory.iterdir()
         if path.is_file() and path.name.upper().startswith(LICENSE_PREFIXES)
     }
-    if not licenses:
-        raise ValueError(f"Linked third-party component {component} has no LICENSE/NOTICE. Review {source / component}.")
     return sorted(licenses)
+
+
+def partition_alloc_license(source, component, paths):
+    """Resolve Chromium's original license for the split PartitionAlloc checkout."""
+    checkout = source / component
+    repository = "https://chromium.googlesource.com/chromium/src"
+    if output("git", "remote", "get-url", "origin", cwd=checkout) != (
+        f"{repository}/base/allocator/partition_allocator.git"
+    ):
+        raise ValueError("PartitionAlloc did not come from the official Chromium split")
+    message = output("git", "log", "-1", "--format=%B", cwd=checkout)
+    match = re.search(r"^GitOrigin-RevId: ([0-9a-f]{40})$", message, re.MULTILINE)
+    if not match:
+        raise ValueError("PartitionAlloc is missing its Chromium source revision")
+    revision = match[1]
+    relative_path = next((path for path in sorted(paths) if path.suffix == ".cc"), min(paths))
+    upstream_path = "base/allocator/partition_allocator/" + relative_path.relative_to(component).as_posix()
+    upstream = b64decode(fetch(f"{repository}/+/{revision}/{upstream_path}?format=TEXT"))
+    code_digest = hashlib.sha256(upstream).hexdigest()
+    if code_digest != file_digest(source / relative_path):
+        raise ValueError("Linked PartitionAlloc source does not match its Chromium origin")
+    original = b64decode(fetch(f"{repository}/+/{revision}/LICENSE?format=TEXT"))
+    if not original:
+        raise ValueError("Missing the original Chromium LICENSE for PartitionAlloc")
+    return original, {
+        "repository": f"{repository}.git", "revision": revision, "licensePath": "LICENSE",
+        "splitRevision": output("git", "rev-parse", "HEAD", cwd=checkout),
+        "matchedSource": upstream_path, "matchedSourceSha256": code_digest,
+    }
 
 
 def copy_licenses(source, package, components):
@@ -145,14 +175,22 @@ def copy_licenses(source, package, components):
     distributed = {}
     for component, paths in sorted(components.items()):
         proof = {}
+        record = {"inputs": sorted(path.as_posix() for path in paths), "licenseFiles": proof}
         for original in license_files(source, component, paths):
             destination = notices / original
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / original, destination)
             proof[destination.relative_to(package).as_posix()] = file_digest(destination)
-        distributed[component.as_posix()] = {
-            "inputs": sorted(path.as_posix() for path in paths), "licenseFiles": proof,
-        }
+        if component == Path("third_party/partition_alloc"):
+            original, origin = partition_alloc_license(source, component, paths)
+            destination = notices / component / "chromium/LICENSE"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(original)
+            proof[destination.relative_to(package).as_posix()] = file_digest(destination)
+            record["licenseOrigin"] = origin
+        if not proof:
+            raise ValueError(f"Linked third-party component {component} has no LICENSE/NOTICE. Review {source / component}.")
+        distributed[component.as_posix()] = record
     write_json(package / "linked-third-party-licenses.json", {"v8": roots, "components": distributed})
 
 

@@ -124,6 +124,12 @@ def package_target(work, target, version, pointer_compression):
         link.update({"archiveBytes": archive.stat().st_size, "archiveMembers": members,
                      "linkedThirdPartyCount": third_party, "pointerCompression": enabled})
         write_json(package / "consumer-link.json", link)
+        notes = [
+            "The deprecated GN argument use_custom_libcxx is explicitly disabled for this SDK.",
+            "The selected builtins PGO setting and its upstream compatibility are recorded in args.gn.",
+        ]
+        if target.startswith("android-"):
+            notes.append("Chromium resource allowlist generation is disabled so official builds can strip debug information.")
         write_json(package / "BUILD_INFO.json", {
             "profile": "magma", "target": target, "abis": [TARGETS[target]], "pointerCompression": enabled,
             "sourceTag": version.version, "sourceRevision": version.revision, "sourceRepository": V8_REPOSITORY,
@@ -131,10 +137,7 @@ def package_target(work, target, version, pointer_compression):
             "depotToolsRevision": version.depot_tools, "depsSha256": file_digest(source / "DEPS"),
             "clang": output(llvm / "clang++", "--version"), "gn": output(gn, "--version"),
             "ninja": output(ninja, "--version"), "effectiveArgs": effective,
-            "compatibilityNotes": [
-                "The deprecated GN argument use_custom_libcxx is explicitly disabled for this SDK.",
-                "The selected builtins PGO setting and its upstream compatibility are recorded in args.gn.",
-            ],
+            "compatibilityNotes": notes,
         })
         dist = ROOT / "dist"
         dist.mkdir(exist_ok=True)
