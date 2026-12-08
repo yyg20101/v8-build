@@ -52,7 +52,7 @@ jobs:
     timeout-minutes: ${{ (startsWith(inputs.target, 'macos-') || startsWith(inputs.target, 'ios-')) && 300 || 150 }}
     env:
       V8_TARGET: ${{ inputs.target }}
-      SCCACHE_CACHE_SIZE: 512M
+      SCCACHE_CACHE_SIZE: 4G
       SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
     outputs:
       version: ${{ steps.package.outputs.version }}
@@ -198,7 +198,7 @@ jobs:
     timeout-minutes: 240
     env:
       V8_TARGET: ${{ inputs.target }}
-      SCCACHE_CACHE_SIZE: 512M
+      SCCACHE_CACHE_SIZE: 4G
       SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
     outputs:
       version: ${{ steps.package.outputs.version }}

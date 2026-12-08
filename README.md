@@ -101,7 +101,7 @@ bin/hello-world
 
 ## 编译缓存与重试
 
-常规编译使用 `sccache` 在同一运行器架构和构建目标下复用 C/C++ 对象。每个目标的对象缓存上限为 512 MiB，跨补丁的命中取决于编译器和实际编译输入。Windows ARM64 由 Clang 直接编译，重试打包可恢复已编译的目录。已验证的 Actions 归档保留 30 天。需要重试打包时，工作流会保存该目标的已编译目录，按版本锁、目标、工具链和 GN 配置精确恢复。[GitHub Actions 缓存规则](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)
+常规编译使用 `sccache` 在同一运行器架构和构建目标下复用 C/C++ 对象。每个目标的对象缓存上限为 4 GiB，跨补丁的命中取决于编译器和实际编译输入。Windows ARM64 由 Clang 直接编译，重试打包可恢复已编译的目录。已验证的 Actions 归档保留 30 天。需要重试打包时，工作流会保存该目标的已编译目录，按版本锁、目标、工具链和 GN 配置精确恢复。[GitHub Actions 缓存规则](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)
 
 独立的单目标工作流用于构建或恢复一个目标的 Actions 归档。可用 `compiled_cache` 指定日志中的完整缓存键。Windows ARM64 原生验证失败时，可在同一运行中重试失败的验证任务，复用已交叉编译的候选包。[单目标工作流](https://github.com/yyg20101/v8-build/actions/workflows/build-target.yml)
 
@@ -121,3 +121,13 @@ V8_TARGET=linux-x64 scripts/build-v8.sh
 脚本根据锁定的 V8 和 depot_tools 提交，用 `gclient` 同步 `DEPS`，再用 GN 和 Ninja 编译 `d8` 与 `v8_monolith`。[V8 构建文档](https://v8.dev/docs/build-gn)
 
 V8 单体静态库要求关闭组件构建模式并内嵌启动快照。沙箱依赖 Chromium 加固的 libc++。项目保留沙箱、国际化与 Temporal，随包提供配置头文件和链接所需的运行库。Linux 工作流从解压后的包运行 `d8`，并链接和运行上游 C++ 示例，验证 JavaScript、ICU 和 WebAssembly。[上游目标定义](https://github.com/v8/v8/blob/15.9.128.52/BUILD.gn) · [V8 嵌入示例](https://v8.dev/docs/embed)
+
+## Magma SDK
+
+在 **Build V8 for Magma** 中选择官方版本、目标和 `pointer_compression`。选择 `both` 会为同一 V8 提交生成 `magma-pc-on` 与 `magma-pc-off`，共享一次 `armeabi-v7a` 构建。选择 `publish_release` 会发布独立的 `v8-<version>-magma` Release。[Magma 工作流](https://github.com/yyg20101/v8-build/actions/workflows/build-magma.yml)
+
+Android 的消费链接使用 NDK `30.0.16248370` 和 API 24。CI 检查 `arm64-v8a` 的 16 KiB LOAD 与 RELRO 边界，以及 `armeabi-v7a` 的 4 KiB 边界。macOS Apple Silicon 使用 Xcode libc++ 链接并原生运行 JavaScript 和 WebAssembly 验证。消费端编译时定义 `V8_GN_HEADER`，将 `android/<abi>/include` 放在 `android/include` 之前。macOS 使用对应的 `macos/arm64/include` 与 `macos/include`。
+
+Magma profile 禁用 V8 沙箱、ThinLTO、Chromium 私有 libc++、ICU、Temporal 与 Rust，保留 unwind tables、JIT 和 Wasm。GN 的 `use_custom_libcxx` 已弃用，仍显式指定为 `false`。上游的 ARM64 builtins PGO profile 要求启用沙箱。ARM32 使用锁定源码中可用的 x86 profile，缺少该文件时关闭 builtins PGO。各目标的 `args.gn` 和 `args.full.txt` 记录实际配置。构建保留固定的 gclient 依赖与 hooks，默认编译 `v8_monolith`，可通过 `V8_BUILD_D8=1` 额外编译 `d8`。
+
+每组 bundle 附带 `prebuilts.lock.json`、逐 ABI 配置头、来源收据、链接证据及关联的许可证原文。下载归档和对应的 `.sha256` 后运行 `sha256sum -c <文件>.sha256`，解压后可用 Magma 的预编译校验器核验。[Magma 校验器](https://github.com/yyg20101/magma/blob/main/tools/verify_v8_prebuilts.py)

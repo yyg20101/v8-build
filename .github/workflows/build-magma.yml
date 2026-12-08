@@ -1,0 +1,219 @@
+name: Build V8 for Magma
+run-name: Magma V8 · ${{ inputs.version }} · PC ${{ inputs.pointer_compression }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact V8 tag or stable
+        type: string
+        default: '15.9.128.62'
+      targets:
+        description: Comma-separated Magma targets
+        type: string
+        default: android-arm64,android-arm,macos-arm64
+      pointer_compression:
+        description: Pointer compression on ARM64
+        type: choice
+        options: ['true', 'false', both]
+        default: 'true'
+      publish_release:
+        description: Publish a separate Magma release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Resolve V8 and Magma targets
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      lock: ${{ steps.resolve.outputs.lock }}
+      ndk: ${{ steps.resolve.outputs.ndk }}
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      flavors: ${{ steps.resolve.outputs.flavors }}
+      targets: ${{ steps.resolve.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Pin sources and expand the build matrix
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          TARGETS: ${{ inputs.targets }}
+          PC: ${{ inputs.pointer_compression }}
+        run: |
+          python3 scripts/magma_config.py plan --version "$VERSION" --targets "$TARGETS" --pointer-compression "$PC"
+
+  build:
+    name: Build and test ${{ matrix.target }} · PC ${{ matrix.pc }}
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.runner == 'macos-26' && 300 || 150 }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      V8_TARGET: ${{ matrix.target }}
+      V8_PROFILE: magma
+      V8_POINTER_COMPRESSION: ${{ matrix.pc == 'on' && '1' || '0' }}
+      SCCACHE_CACHE_SIZE: 4G
+      SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Select pinned source and tools
+        id: pin
+        env:
+          LOCK: ${{ needs.plan.outputs.lock }}
+        run: |
+          lock="$RUNNER_TEMP/v8-version.lock"
+          printf '%s\n' "$LOCK" > "$lock"
+          printf 'V8_LOCK_FILE=%s\n' "$lock" >> "$GITHUB_ENV"
+          hash=$(shasum -a 256 "$lock")
+          printf 'hash=%s\n' "${hash%% *}" >> "$GITHUB_OUTPUT"
+      - name: Select Apple Silicon Xcode 26.6
+        id: xcode
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          xcodebuild -version
+          printf 'DEVELOPER_DIR=%s\nV8_BUILD_JOBS=2\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          printf 'build=%s\n' "$(xcodebuild -version | awk '/Build version/ { print $3 }')" >> "$GITHUB_OUTPUT"
+      - name: Install Android build and consumer dependencies
+        if: runner.os == 'Linux'
+        env:
+          NDK_VERSION: ${{ needs.plan.outputs.ndk }}
+        run: |
+          packages=(build-essential libglib2.0-dev pkg-config xz-utils)
+          if [[ "$V8_TARGET" == android-arm ]]; then
+            sudo dpkg --add-architecture i386
+            packages+=(g++-multilib libatomic1:i386)
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          if [[ ! -f "$ndk/source.properties" ]]; then
+            sdkmanager --sdk_root="$ANDROID_HOME" --install "ndk;$NDK_VERSION"
+          fi
+          grep -Fx "Pkg.Revision = $NDK_VERSION" "$ndk/source.properties"
+          printf 'V8_MAGMA_ANDROID_NDK=%s\n' "$ndk" >> "$GITHUB_ENV"
+      - name: Restore compiled workspace for package recovery
+        id: compiled
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/v8-work
+          key: >-
+            ${{ format('magma-build-{0}-{1}-{2}-{3}-{4}-{5}', runner.arch, matrix.target,
+                matrix.pc, steps.xcode.outputs.build, steps.pin.outputs.hash,
+                hashFiles('args/magma/*.gn', 'scripts/magma_config.py', 'scripts/build-config.sh', 'scripts/build-v8.sh')) }}
+      - name: Restore C++ compiler cache
+        id: compiler-cache
+        if: steps.compiled.outputs.cache-hit != 'true'
+        uses: ./.github/actions/compiler-cache
+        with:
+          target: magma-${{ matrix.target }}-pc-${{ matrix.pc }}
+          lock_hash: ${{ steps.pin.outputs.hash }}
+      - name: Compile v8_monolith
+        id: compile
+        if: steps.compiled.outputs.cache-hit != 'true'
+        env:
+          SCCACHE_DIR: ${{ runner.temp }}/v8-sccache
+          V8_USE_SCCACHE: ${{ steps.compiler-cache.outputs.enabled == 'true' && '1' || '0' }}
+        run: scripts/build-v8.sh --compile-only "$RUNNER_TEMP/v8-work"
+      - name: Verify and package the Magma target
+        run: scripts/package-v8.sh "$RUNNER_TEMP/v8-work"
+      - name: Upload target package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: magma-target-${{ matrix.target }}-pc-${{ matrix.pc }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - name: Upload failed GN configuration
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: magma-diagnosis-${{ matrix.target }}-pc-${{ matrix.pc }}
+          path: ${{ runner.temp }}/v8-work/v8/out/${{ matrix.target }}/args*
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Save compiled workspace for a packaging retry
+        if: failure() && steps.compile.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/v8-work
+          key: ${{ steps.compiled.outputs.cache-primary-key }}
+
+  assemble:
+    name: Assemble and verify magma-pc-${{ matrix.pc }}
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        pc: ${{ fromJSON(needs.plan.outputs.flavors) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: magma-target-*
+          path: inputs
+      - name: Check the lock and assemble the SDK
+        env:
+          TARGETS: ${{ needs.plan.outputs.targets }}
+          PC: ${{ matrix.pc }}
+        run: |
+          IFS=, read -r -a targets <<< "$TARGETS"
+          archives=()
+          for target in "${targets[@]}"; do
+            flavor="$PC"
+            if [[ "$target" == android-arm ]]; then flavor=off; fi
+            files=(inputs/magma-target-"$target"-pc-"$flavor"/*.tar.gz)
+            test "${#files[@]}" -eq 1 && test -f "${files[0]}"
+            archives+=("${files[0]}")
+          done
+          python3 scripts/assemble_magma_bundle.py --targets "$TARGETS" --output dist --pc "$PC" "${archives[@]}"
+      - name: Upload Magma bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: magma-pc-${{ matrix.pc }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  publish:
+    name: Publish the separate Magma release
+    needs: [plan, assemble]
+    if: inputs.publish_release && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: v8-magma-release-${{ needs.plan.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: magma-pc-*
+          path: bundles
+      - name: Publish verified artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: python3 scripts/publish_magma.py "$VERSION" bundles
