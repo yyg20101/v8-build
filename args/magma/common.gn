@@ -27,6 +27,7 @@ v8_use_external_startup_data = false
 v8_use_host_cpu_arm_features = false
 v8_enable_sandbox = false
 v8_enable_i18n_support = false
+v8_depend_on_icu_data_file = false
 v8_enable_temporal_support = false
 
 v8_enable_webassembly = true

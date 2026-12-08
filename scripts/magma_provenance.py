@@ -14,6 +14,7 @@ from v8_version import fetch
 
 
 LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT")
+TRANSLATION_UNITS = {".c", ".cc", ".cpp", ".m", ".mm", ".s", ".S", ".asm"}
 
 
 def file_digest(path):
@@ -174,7 +175,7 @@ def clang_resource_license(source, component):
     return original, {"repository": repository, "revision": revision, "licensePath": path}
 
 
-def copy_licenses(source, package, components):
+def copy_licenses(source, package, components, compiled_sources=None):
     notices = package / "licenses"
     notices.mkdir()
     roots = {}
@@ -187,7 +188,11 @@ def copy_licenses(source, package, components):
     distributed = {}
     for component, paths in sorted(components.items()):
         proof = {}
-        record = {"inputs": sorted(path.as_posix() for path in paths), "licenseFiles": proof}
+        record = {
+            "inputs": sorted(path.as_posix() for path in paths),
+            "compiledSources": sorted(path.as_posix() for path in (compiled_sources or {}).get(component, ())),
+            "licenseFiles": proof,
+        }
         for original in license_files(source, component, paths):
             destination = notices / original
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -233,6 +238,7 @@ def trace_archive(source, build, package, archive, ar):
     dependencies = compiler_deps(output(*ninja, "-t", "deps"), resolve)
     compiled = set()
     components = defaultdict(set)
+    compiled_sources = defaultdict(set)
     report = []
     archives = list(archive_members(archive))
     if not archives or sorted(Path(name).name for name in names) != sorted(Path(name).name for name, _ in archives):
@@ -252,11 +258,17 @@ def trace_archive(source, build, package, archive, ar):
             matches = exact
         obj, src = matches[0]
         compiled.add(obj)
-        inputs = set(source_inputs(source, build, {src, *dependencies.get(obj, ())}, graph))
+        compiler_inputs = {src, *dependencies.get(obj, ())}
+        units = {path.relative_to(source) for path in compiler_inputs
+                 if path.suffix in TRANSLATION_UNITS and path.is_relative_to(source)
+                 and not path.is_relative_to(build)}
+        inputs = set(source_inputs(source, build, compiler_inputs, graph))
         for path in inputs:
             if "third_party" in path.parts[:-1]:
                 component = Path(*path.parts[:path.parts.index("third_party") + 2])
                 components[component].add(path)
+                if path in units:
+                    compiled_sources[component].add(path)
         report.append(f"{name}\t{obj.relative_to(build)}\t{src.relative_to(source)}\t{fingerprint}")
     (package / "linked-inputs.txt").write_text(
         f"Archive members: {len(archives)}\n"
@@ -266,5 +278,5 @@ def trace_archive(source, build, package, archive, ar):
         + raw_inputs + "\n",
         encoding="utf-8",
     )
-    copy_licenses(source, package, components)
+    copy_licenses(source, package, components, compiled_sources)
     return len(archives), len(components)

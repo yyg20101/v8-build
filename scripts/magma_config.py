@@ -78,7 +78,7 @@ def validate_gn(arguments, target, pointer_compression):
         "v8_enable_turbofan": True, "v8_enable_cluster_build": True, "v8_enable_snapshot_compression": True,
         "v8_enable_sandbox": False, "use_thin_lto": False, "is_cfi": False, "exclude_unwind_tables": False,
         "use_custom_libcxx": False, "use_custom_libunwind": False, "use_rtti": False, "enable_rust": False,
-        "v8_enable_i18n_support": False, "v8_enable_temporal_support": False,
+        "v8_enable_i18n_support": False, "v8_depend_on_icu_data_file": False, "v8_enable_temporal_support": False,
         "v8_enable_pointer_compression": enabled, "v8_enable_pointer_compression_shared_cage": enabled,
         "v8_enable_static_roots": enabled,
     }
