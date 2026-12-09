@@ -11,7 +11,8 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 source "$root/scripts/build-config.sh"
 build_root=$(cd -- "$1" && pwd)
 if [[ "$profile" == magma ]]; then
-  exec python3 "$root/scripts/package_magma.py" "$build_root" "$target" "$lock" "$pointer_compression"
+  exec python3 "$root/scripts/package_magma.py" "$build_root" "$target" "$lock" "$pointer_compression" \
+    --arm64-opt-mode "$arm64_opt_mode"
 fi
 package_work=$(mktemp -d "$build_root/package.XXXXXXXX")
 trap 'rm -rf -- "$package_work"' EXIT

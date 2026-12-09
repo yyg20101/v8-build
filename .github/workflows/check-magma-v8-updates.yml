@@ -1,0 +1,27 @@
+name: Check Magma V8 updates
+
+on:
+  schedule:
+    - cron: '23 1 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: magma-v8-security-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compare Chromium Dash Android Stable with the Magma lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check_magma_v8_updates.py

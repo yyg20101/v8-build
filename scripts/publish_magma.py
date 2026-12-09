@@ -8,13 +8,14 @@ from tempfile import TemporaryDirectory
 from time import sleep
 
 from assemble_magma_bundle import DIRECTORIES, extract_package, load_json, source_receipt, verify_bundle
+from check_android_elf import check_magma_elf
 from magma_config import ANDROID_API, NDK_VERSION, TARGETS, validate_gn
 from magma_provenance import file_digest
 from v8_release import asset_digests, find_release, gh_release
 from v8_version import VERSION, github
 
 
-def inspect_bundle(root, version, pc):
+def inspect_bundle(root, version, pc, *, published=False):
     verify_bundle(root)
     info = load_json(root / "BUILD_INFO.json")
     lock = load_json(root / "prebuilts.lock.json")
@@ -24,10 +25,15 @@ def inspect_bundle(root, version, pc):
     if (set(info["abis"]) != set(TARGETS.values()) or set(info["targets"]) != set(TARGETS)
             or set(lock["components"]) != {*TARGETS, "android-include", "macos-include"}):
         raise ValueError(f"{root.name}: publication requires all Magma ABIs")
+    arm64 = info["targets"]["android-arm64"]
+    historical = published and "arm64OptMode" not in arm64
+    if not historical and arm64.get("arm64OptMode") != "speed":
+        raise ValueError("The Magma release requires the standard Android ARM64 speed bundle")
     for target, relative in DIRECTORIES.items():
         target_pc = enabled and target != "android-arm"
         directory = root / relative
-        flags = validate_gn((directory / "args.full.txt").read_text(), target, str(int(target_pc)))
+        flags = validate_gn((directory / "args.full.txt").read_text(), target, str(int(target_pc)),
+                            historical=historical)
         if flags != info["targets"][target]["effectiveArgs"]:
             raise ValueError(f"{root.name}: GN configuration differs from the receipt for {target}")
         link = load_json(directory / "consumer-link.json")
@@ -39,11 +45,16 @@ def inspect_bundle(root, version, pc):
             NDK_VERSION, ANDROID_API, 16384 if target == "android-arm64" else 4096,
         ):
             raise ValueError(f"{root.name}: unexpected NDK, API or alignment for {target}")
+        if android and not historical:
+            machine = "AArch64" if target == "android-arm64" else "ARM"
+            verified = check_magma_elf((directory / "consumer-link-elf.txt").read_text(), machine)
+            if any(link.get(key) != value for key, value in verified.items()):
+                raise ValueError(f"{root.name}: ELF report differs from the receipt for {target}")
     arm = DIRECTORIES["android-arm"] + "/libv8_monolith.a"
     return source_receipt(info), lock["components"]["android-arm"]["files"][arm]
 
 
-def bundle_pair(bundles, version):
+def bundle_pair(bundles, version, *, published=False):
     if not re.fullmatch(VERSION, version):
         raise ValueError("Expected a resolved V8 version")
     names = {f"v8-{version}-magma-pc-{pc}.tar.gz": pc for pc in ("on", "off")}
@@ -57,7 +68,7 @@ def bundle_pair(bundles, version):
         checksum = archive.with_name(archive.name.removesuffix(".tar.gz") + ".sha256")
         with TemporaryDirectory(prefix="magma-verify-") as directory:
             root = extract_package(archive, Path(directory), checksum_file=checksum)
-            current = inspect_bundle(root, version, names[archive.name])
+            current = inspect_bundle(root, version, names[archive.name], published=published)
         if identity is not None and current != identity:
             raise ValueError("Magma bundles must share one source lock and one ARMv7 archive")
         identity = current
@@ -124,7 +135,7 @@ def publish(repository, version, bundles, commit):
             downloaded.mkdir()
             patterns = [arg for name in assets for arg in ("--pattern", name)]
             gh_release(repository, "download", tag, "--dir", str(downloaded), *patterns)
-            _, previous, previous_source = bundle_pair(downloaded, version)
+            _, previous, previous_source = bundle_pair(downloaded, version, published=not release["draft"])
             if previous_source != source or not previous.items() <= uploaded.items():
                 raise ValueError(f"Existing Magma release assets do not match the source lock for {tag}")
             digests = previous

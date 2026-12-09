@@ -126,10 +126,24 @@ V8 单体静态库要求关闭组件构建模式并内嵌启动快照。沙箱�
 
 **Build V8 for Magma** 默认构建三个目标和两套指针压缩配置，共享一次 `armeabi-v7a` 构建。默认分支的两套完整 bundle 都通过验收后，工作流会将原归档及 SHA-256 文件自动发布到同一个 `v8-<version>-magma` Release。发布说明包含 V8 版本、支持的 ABI、NDK/API 和编译配置。同版本已发布并通过校验的完整文件继续复用。单目标、单配置或关闭 `publish_release` 的运行交付 Actions 工件。[Magma 工作流](https://github.com/yyg20101/v8-build/actions/workflows/build-magma.yml)
 
-Android 的消费链接使用 NDK `30.0.16248370` 和 API 24。CI 检查 `arm64-v8a` 的 16 KiB LOAD 与 RELRO 边界，以及 `armeabi-v7a` 的 4 KiB 边界。macOS Apple Silicon 使用 Xcode libc++ 链接并原生运行 JavaScript 和 WebAssembly 验证。消费端编译时定义 `V8_GN_HEADER`，将 `android/<abi>/include` 放在 `android/include` 之前。macOS 使用对应的 `macos/arm64/include` 与 `macos/include`。
+`version=locked` 读取 `versions/magma.lock` 中固定的 V8 tag、源码提交和 depot_tools 提交。也可显式选择 V8 tag 或 `stable`。 `arm64_opt_mode` 只影响 Android ARM64。
 
-Magma profile 禁用 V8 沙箱、ThinLTO、Chromium 私有 libc++、ICU、Temporal 与 Rust，保留 unwind tables、JIT 和 Wasm。GN 的 `use_custom_libcxx` 已弃用，仍显式指定为 `false`。上游的 ARM64 builtins PGO profile 要求启用沙箱。ARM32 使用锁定源码中可用的 x86 profile，缺少该文件时关闭 builtins PGO。各目标的 `args.gn` 和 `args.full.txt` 记录实际配置。构建保留固定的 gclient 依赖与 hooks，默认编译 `v8_monolith`，可通过 `V8_BUILD_D8=1` 额外编译 `d8`。
+| 参数值 | Android ARM64 编译配置 | 交付 |
+| --- | --- | --- |
+| `speed`（默认） | `is_high_end_android=true`、`optimize_for_size=false` | 标准包，完整 PC-on/off 对进入发布验收 |
+| `size` | `is_high_end_android=false`、`optimize_for_size=true` | 带 `-size` 后缀的 Actions 工件 |
+| `both` | 各编译一次，复用本次 ARMv7 和 macOS 构建 | 两档分包，标准包进入发布验收，在 Assemble 摘要中按 PC 配置比较 |
+
+Android 的消费链接使用 NDK `30.0.16248370` 和 API 24。CI 检查 `arm64-v8a` 的 16 KiB LOAD 与 RELRO 边界，以及 `armeabi-v7a` 的 4 KiB 边界。探针保留 `.eh_frame` 或 `.ARM.exidx`，动态导出限于 `magma_v8_smoke`。`consumer-link.json` 和 Actions 摘要记录剥离后的共享库及各段字节数。macOS Apple Silicon 原生执行同一探针，验证 Fast API、Wasm 流式编译及缓存恢复、mmap ArrayBuffer、堆限制回调、JS 代码缓存及跨线程中断。消费端编译时定义 `V8_GN_HEADER`，将 `android/<abi>/include` 放在 `android/include` 之前。macOS 使用对应的 `macos/arm64/include` 与 `macos/include`。
+
+Magma profile 禁用 V8 沙箱、ThinLTO、Chromium 私有 libc++、ICU、Temporal 与 Rust，保留 unwind tables、JIT 和 Wasm。GN 的 `use_custom_libcxx` 已弃用，仍显式指定为 `false`。ARM64 PC-on 启用短内建调用和 external code space。上游的 ARM64 builtins PGO profile 要求启用沙箱。ARM32 使用锁定源码中可用的 x86 profile，缺少该文件时关闭 builtins PGO。各目标的 `args.gn`、`args.full.txt` 和 `BUILD_INFO.json` 记录实际配置。构建保留固定的 gclient 依赖与 hooks，默认编译 `v8_monolith`，可通过 `V8_BUILD_D8=1` 额外编译 `d8`。
 
 Android 的 official 构建关闭 Chromium 的资源允许列表生成，保留剥离调试信息的设置。Magma 快照生成也关闭 ICU 数据文件依赖。指针压缩开启时，V8 保留内部 PartitionAlloc，关闭替换宿主全局分配器的 shim 以适配系统 libc++。组包根据 PartitionAlloc 的拆分提交验证原始 Chromium 修订中的源码与许可证。许可清单标出实际编译的源码，并记录传递头文件和生成输入。编译器内建头文件的许可证按实际 Clang 修订取回。
 
 每组 bundle 附带 `prebuilts.lock.json`、逐 ABI 配置头、来源收据、链接证据及关联的许可证原文。下载归档和对应的 `.sha256` 后运行 `sha256sum -c <文件>.sha256`，解压后可用 Magma 的预编译校验器核验。[Magma 校验器](https://github.com/yyg20101/magma/blob/main/tools/verify_v8_prebuilts.py)
+
+目标包与汇总包按路径排序并归一化 tar 元数据和 gzip 时间戳。归档哈希仍取决于库文件和验收收据的内容。
+
+本地校验运行 `python3 -m unittest discover -s tests -v`。Linux x86_64 上可用 `V8_PROFILE=magma V8_TARGET=android-arm64 V8_ARM64_OPT_MODE=size scripts/build-v8.sh` 编译并执行打包验收。CI 比较可选择 `arm64_opt_mode=both`、`pointer_compression=both` 和 `publish_release=false`。
+
+**Check Magma V8 updates** 每周比较 Chrome Android Stable 使用的 V8 与生产锁。发现更高版本时创建或更新带 `security-check` 标签的跟踪 Issue，由维护者核对适用 CVE 并决定是否更新。可运行 `python3 scripts/check_magma_v8_updates.py --dry-run` 查看巡检结果。[版本巡检工作流](https://github.com/yyg20101/v8-build/actions/workflows/check-magma-v8-updates.yml)

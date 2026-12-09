@@ -10,7 +10,8 @@ import shutil
 import tarfile
 from tempfile import TemporaryDirectory
 
-from magma_config import DEPOT_REPOSITORY, TARGETS, V8_REPOSITORY
+from magma_archive import write_tar_gz
+from magma_config import ARM64_OPT_MODES, DEPOT_REPOSITORY, TARGETS, V8_REPOSITORY
 from magma_provenance import file_digest, write_json
 from v8_version import VERSION
 
@@ -110,7 +111,7 @@ def extract_package(archive, directory, *, checksum_file=None):
     return directory / name
 
 
-def assemble(packages, destination, pc, requested=None):
+def assemble(packages, destination, pc, requested=None, arm64_opt_mode="speed"):
     destination.mkdir()
     metadata, components, platforms, revisions, metrics = {}, {}, {}, [], {}
     receipt = None
@@ -132,6 +133,10 @@ def assemble(packages, destination, pc, requested=None):
             "passed", enabled, library.stat().st_size,
         ):
             raise ValueError(f"{target}: invalid consumer verification receipt")
+        if target == "android-arm64" and (
+            info.get("arm64OptMode", "speed"), link.get("arm64OptMode", "speed")
+        ) != (arm64_opt_mode, arm64_opt_mode):
+            raise ValueError("Android ARM64 package does not match the requested optimization mode")
         metrics[target] = link
         for relative, expected in package_licenses(package, link).items():
             notice = destination / NOTICE / Path(relative).relative_to("licenses")
@@ -173,8 +178,12 @@ def assemble(packages, destination, pc, requested=None):
         metadata[target] = {name: info[name] for name in (
             "clang", "gn", "ninja", "pointerCompression", "effectiveArgs", "compatibilityNotes",
         )}
+        if "arm64OptMode" in info and target == "android-arm64":
+            metadata[target]["arm64OptMode"] = info["arm64OptMode"]
 
-    if not receipt or (requested is not None and set(components) != set(requested)):
+    if not receipt or (requested is not None and set(components) != set(requested)) or (
+        arm64_opt_mode == "size" and "android-arm64" not in components
+    ):
         raise ValueError("The target packages do not cover the requested Magma bundle")
     orig_notice = destination / NOTICE
     (orig_notice / "SOURCE.txt").write_text(
@@ -237,18 +246,22 @@ def verify_bundle(root):
         raise ValueError("Magma lock file coverage differed from the bundle contents")
 
 
-def summary(metrics, pc):
+def summary(metrics, pc, arm64_opt_mode):
     heading = [
-        f"### Magma pc-{pc}", "",
-        "| Target | Archive bytes | Stripped .so bytes | Pointer compression | LOAD and RELRO | Third-party |",
-        "| --- | ---: | ---: | --- | --- | ---: |",
+        f"### Magma pc-{pc} · Android ARM64 {arm64_opt_mode}", "",
+        "| Target | Archive bytes | Stripped .so bytes | .text | .rodata | .eh_frame | .ARM.exidx "
+        "| Pointer compression | LOAD and RELRO | Third-party |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |",
     ]
     for target, link in sorted(metrics.items()):
         aligned = ("Native JS/Wasm passed" if "pageSize" not in link else
                    f"{link['pageSize'] // 1024} KiB, ends " +
                    ", ".join(hex(segment["endAddress"]) for segment in link["gnuRelro"]))
+        sections = link.get("sectionBytes", {})
+        sizes = " | ".join(str(sections.get(name, "—")) for name in (".text", ".rodata", ".eh_frame", ".ARM.exidx"))
         heading.append(f"| {target} | {link['archiveBytes']} | {link.get('strippedSharedObjectBytes', '—')} | "
-                       f"{str(link['pointerCompression']).lower()} | {aligned} | {link['linkedThirdPartyCount']} |")
+                       f"{sizes} | {str(link['pointerCompression']).lower()} | {aligned} | "
+                       f"{link['linkedThirdPartyCount']} |")
     return "\n".join(heading) + "\n"
 
 
@@ -257,6 +270,7 @@ def main():
     parser.add_argument("packages", nargs="+", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--pc", choices=("on", "off"), required=True)
+    parser.add_argument("--arm64-opt-mode", choices=ARM64_OPT_MODES, default="speed")
     parser.add_argument("--targets", help="Comma-separated list of required targets")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -266,19 +280,19 @@ def main():
         packages = [extract_package(path, workspace / str(index)) if path.is_file() else path
                     for index, path in enumerate(args.packages)]
         staging = workspace / "bundle"
-        metrics = assemble(packages, staging, args.pc, requested)
+        metrics = assemble(packages, staging, args.pc, requested, args.arm64_opt_mode)
         version = load_json(staging / "BUILD_INFO.json")["sourceTag"]
         subset = "" if set(metrics) == set(TARGETS) else "-" + "_".join(sorted(metrics))
-        base = f"v8-{version}-magma-pc-{args.pc}{subset}"
+        variant = "-size" if args.arm64_opt_mode == "size" else ""
+        base = f"v8-{version}-magma-pc-{args.pc}{subset}{variant}"
         archive = args.output / f"{base}.tar.gz"
-        with tarfile.open(archive, "w:gz", compresslevel=6) as stream:
-            stream.add(staging, arcname=base)
+        write_tar_gz(staging, archive, base)
         (args.output / f"{base}.sha256").write_text(f"{file_digest(archive)}  {archive.name}\n", encoding="utf-8")
-        text = summary(metrics, args.pc)
+        text = summary(metrics, args.pc, args.arm64_opt_mode)
         print(text)
         if github_summary := os.environ.get("GITHUB_STEP_SUMMARY"):
-            with Path(github_summary).open("a") as stream:
-                stream.write(text)
+            with Path(github_summary).open("a", encoding="utf-8") as stream:
+                stream.write(text + "\n")
 
 
 if __name__ == "__main__":

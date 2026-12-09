@@ -6,36 +6,64 @@ import os
 from pathlib import Path
 import re
 
-from v8_version import resolve
+from v8_version import Version, resolve
 
 
 ROOT = Path(__file__).resolve().parents[1]
+MAGMA_LOCK = ROOT / "versions/magma.lock"
 TARGETS = {"android-arm64": "arm64-v8a", "android-arm": "armeabi-v7a", "macos-arm64": "arm64"}
 DEFAULT_TARGETS = ",".join(TARGETS)
+ARM64_OPT_MODES = ("speed", "size")
 NDK_VERSION = "30.0.16248370"
 ANDROID_API = 24
 V8_REPOSITORY = "https://chromium.googlesource.com/v8/v8.git"
 DEPOT_REPOSITORY = "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
 
+TRIMMED_GN_ARGS = {
+    "v8_enable_continuation_preserved_embedder_data": False,
+    "v8_enable_extensible_ro_snapshot": False,
+    "v8_enable_lazy_source_positions": True,
+    "v8_enable_v8_checks": False,
+    "v8_enable_debug_code": False,
+    "v8_enable_handle_zapping": False,
+    "v8_enable_verify_csa": False,
+    "v8_enable_verify_write_barriers": False,
+    "v8_enable_memory_accounting_checks": False,
+}
 
-def matrix(targets, pointer_compression):
+
+def load_magma_lock(path=MAGMA_LOCK):
+    return Version.from_lock(path.read_text(encoding="utf-8").strip())
+
+
+def matrix(targets, pointer_compression, arm64_opt_mode="speed"):
     selected = [part.strip() for part in targets.split(",")]
     if len(set(selected)) != len(selected) or any(target not in TARGETS for target in selected):
         raise ValueError("Use distinct targets from " + DEFAULT_TARGETS)
     if pointer_compression not in ("true", "false", "both"):
         raise ValueError("pointer_compression must be true, false or both")
+    if arm64_opt_mode not in (*ARM64_OPT_MODES, "both"):
+        raise ValueError("arm64_opt_mode must be speed, size or both")
     flavor = {"true": ["on"], "false": ["off"], "both": ["on", "off"]}[pointer_compression]
+    modes = ARM64_OPT_MODES if arm64_opt_mode == "both" else (arm64_opt_mode,)
     return [
-        {"target": target, "pc": pc,
+        {"target": target, "pc": pc, "arm64_opt_mode": mode,
          "runner": "macos-26" if target == "macos-arm64" else "ubuntu-24.04"}
         for target in selected
         for pc in (["off"] if target == "android-arm" else flavor)
+        for mode in (modes if target == "android-arm64" else ("speed",))
     ], flavor
 
 
-def gn_arguments(target, pointer_compression, source):
-    if target not in TARGETS or pointer_compression not in ("0", "1"):
-        raise ValueError("Invalid Magma target or V8_POINTER_COMPRESSION")
+def check_selection(target, pointer_compression, arm64_opt_mode):
+    if (target not in TARGETS or pointer_compression not in ("0", "1")
+            or arm64_opt_mode not in ARM64_OPT_MODES
+            or (target != "android-arm64" and arm64_opt_mode != "speed")):
+        raise ValueError("Invalid Magma target, V8_POINTER_COMPRESSION or V8_ARM64_OPT_MODE")
+
+
+def gn_arguments(target, pointer_compression, source, arm64_opt_mode="speed"):
+    check_selection(target, pointer_compression, arm64_opt_mode)
     configs = ROOT / "args/magma"
     names = ["common.gn"]
     if target.startswith("android-"):
@@ -53,6 +81,9 @@ def gn_arguments(target, pointer_compression, source):
     else:
         reason = "Upstream ARM64 builtins profiles require the V8 sandbox."
     text = "\n".join((configs / name).read_text() for name in names)
+    if target == "android-arm64":
+        size = arm64_opt_mode == "size"
+        text += f"\nis_high_end_android = {str(not size).lower()}\noptimize_for_size = {str(size).lower()}\n"
     if enabled:
         text += (
             "\n# Use PartitionAlloc internally without interposing the embedder's allocator.\n"
@@ -62,11 +93,17 @@ def gn_arguments(target, pointer_compression, source):
         f"\nv8_enable_pointer_compression = {pc}\n"
         f"v8_enable_pointer_compression_shared_cage = {pc}\n"
         f"v8_enable_static_roots = {pc}\n"
+        # V8 BUILD.gn disables short calls on ARM64 without pointer compression.
+        # With the shared cage, short calls and external code space work with
+        # the sandbox disabled. Specify booleans so GN reports the effective values.
+        f"v8_enable_short_builtin_calls = {pc}\n"
+        f"v8_enable_external_code_space = {pc}\n"
         f"# {reason}\nv8_enable_builtins_optimization = {str(pgo).lower()}\n"
     )
 
 
-def validate_gn(arguments, target, pointer_compression):
+def validate_gn(arguments, target, pointer_compression, arm64_opt_mode="speed", *, historical=False):
+    check_selection(target, pointer_compression, arm64_opt_mode)
     enabled = pointer_compression == "1" and target != "android-arm"
     effective = dict(re.findall(
         r"^(\w+)\n[ \t]+Current value(?: \(from the default\))? = ([^\n]+)",
@@ -84,9 +121,26 @@ def validate_gn(arguments, target, pointer_compression):
     }
     if enabled:
         required["use_allocator_shim"] = False
-    for name, value in required.items():
+    redlines = {"v8_monolithic": True, "v8_use_host_cpu_arm_features": False}
+    if not historical:
+        required |= redlines | TRIMMED_GN_ARGS | {
+            "v8_enable_short_builtin_calls": enabled, "v8_enable_external_code_space": enabled,
+        }
+        if target == "android-arm64":
+            required |= {"is_high_end_android": arm64_opt_mode == "speed",
+                         "optimize_for_size": arm64_opt_mode == "size"}
+    for name, value in (required | redlines).items():
         if effective.get(name, "").strip() != str(value).lower():
             raise ValueError(f"{target}: expected {name} = {str(value).lower()} in GN arguments")
+    if not historical:
+        cfi = effective.get("v8_control_flow_integrity", "").strip()
+        arm_cfi = effective.get("arm_control_flow_integrity", "").strip()
+        if cfi not in ("true", "false"):
+            raise ValueError(f"{target}: missing boolean v8_control_flow_integrity in GN arguments")
+        if arm_cfi not in ('"none"', '"pac"', '"standard"') and (arm_cfi or target != "android-arm"):
+            raise ValueError(f"{target}: missing or invalid arm_control_flow_integrity in GN arguments")
+        required |= {"v8_control_flow_integrity": cfi == "true",
+                     "arm_control_flow_integrity": json.loads(arm_cfi) if arm_cfi else None}
     return required
 
 
@@ -94,32 +148,39 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     command = parser.add_subparsers(dest="command", required=True)
     plan = command.add_parser("plan")
-    plan.add_argument("--version", default="15.9.128.62")
+    plan.add_argument("--version", default="locked")
     plan.add_argument("--targets", default=DEFAULT_TARGETS)
     plan.add_argument("--pointer-compression", choices=("true", "false", "both"), default="both")
+    plan.add_argument("--arm64-opt-mode", choices=(*ARM64_OPT_MODES, "both"), default="speed")
     args = command.add_parser("args")
     args.add_argument("target", choices=TARGETS)
     args.add_argument("pointer_compression", choices=("0", "1"))
     args.add_argument("source", type=Path)
+    args.add_argument("--arm64-opt-mode", choices=ARM64_OPT_MODES, default="speed")
     check = command.add_parser("check")
     check.add_argument("target", choices=TARGETS)
     check.add_argument("pointer_compression", choices=("0", "1"))
     check.add_argument("args", type=Path)
+    check.add_argument("--arm64-opt-mode", choices=ARM64_OPT_MODES, default="speed")
     options = parser.parse_args()
     if options.command == "args":
-        print(gn_arguments(options.target, options.pointer_compression, options.source), end="")
+        print(gn_arguments(options.target, options.pointer_compression, options.source, options.arm64_opt_mode), end="")
     elif options.command == "check":
-        validate_gn(options.args.read_text(), options.target, options.pointer_compression)
+        validate_gn(options.args.read_text(), options.target, options.pointer_compression, options.arm64_opt_mode)
     else:
-        builds, flavors = matrix(options.targets, options.pointer_compression)
+        builds, flavors = matrix(options.targets, options.pointer_compression, options.arm64_opt_mode)
         targets = dict.fromkeys(build["target"] for build in builds)
-        version = resolve(options.version)
+        modes = list(dict.fromkeys(build["arm64_opt_mode"] for build in builds
+                                   if build["target"] == "android-arm64")) or ["speed"]
+        version = load_magma_lock() if options.version.strip() in ("", "locked") else resolve(options.version)
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
             for name, value in {
                 "version": version.version, "lock": version.lock(), "ndk": NDK_VERSION,
                 "matrix": json.dumps({"include": builds}), "flavors": json.dumps(flavors),
                 "targets": ",".join(targets),
-                "full_matrix": str(len(flavors) == 2 and targets.keys() == TARGETS.keys()).lower(),
+                "arm64_modes": json.dumps(modes),
+                "full_matrix": str(len(flavors) == 2 and targets.keys() == TARGETS.keys()
+                                   and "speed" in modes).lower(),
             }.items():
                 print(f"{name}={value}", file=stream)
 

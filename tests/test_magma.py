@@ -8,15 +8,18 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from assemble_magma_bundle import NOTICE, assemble, header_tree, verify_bundle
-from check_android_elf import check_elf
+from check_android_elf import check_elf, check_magma_elf
+from check_magma_v8_updates import LABEL, MARKER, TITLE, update_kind, upsert_issue
+from magma_archive import write_tar_gz
 from magma_config import (
     ANDROID_API, DEPOT_REPOSITORY, NDK_VERSION, ROOT, TARGETS, V8_REPOSITORY,
-    gn_arguments, main as magma_config_main, matrix, validate_gn,
+    TRIMMED_GN_ARGS, gn_arguments, load_magma_lock, main as magma_config_main, matrix, validate_gn,
 )
 from magma_provenance import copy_licenses, file_digest, write_json
 from publish_magma import bundle_pair, publish, release_notes
@@ -26,6 +29,32 @@ from v8_version import Version
 VERSION = "15.9.128.62"
 TAG = f"v8-{VERSION}-magma"
 REPOSITORY = "example/v8-build"
+
+
+def gn_listing(args, target):
+    entries = re.findall(r"^(\w+) = ([^\n]+)", args, re.MULTILINE)
+    defaults = {"v8_control_flow_integrity": "true" if target == "android-arm64" else "false"}
+    if target != "android-arm":
+        defaults["arm_control_flow_integrity"] = '"standard"' if target == "android-arm64" else '"none"'
+    lines = [f"{name}\n    Current value = {value}" for name, value in entries]
+    lines.extend(f"{name}\n    Current value (from the default) = {value}" for name, value in defaults.items())
+    return "\n\n".join(lines)
+
+
+def elf_report(machine):
+    is_arm64 = machine == "AArch64"
+    unwind = ".eh_frame" if is_arm64 else ".ARM.exidx"
+    return (
+        f"Machine: {machine}\n"
+        f"  LOAD 0x000000 0x000000 0x000000 0x028000 0x028000 R E {'0x4000' if is_arm64 else '0x1000'}\n"
+        "  GNU_RELRO 0x028000 0x02c000 0x02c000 0x001000 0x004000 R 0x1\n"
+        "  [ 8] .rodata PROGBITS 00000100 000100 000010 00 A 0 0 4\n"
+        f"  [ 9] {unwind} PROGBITS 00000200 000200 000020 00 A 0 0 4\n"
+        "  [10] .text PROGBITS 00000300 000300 000abc 00 AX 0 0 4\n"
+        "Symbol table '.dynsym' contains 4 entries:\n"
+        "  1: 000000 0 FUNC GLOBAL DEFAULT UND malloc@LIBC (2)\n"
+        "  2: 000021 40 FUNC GLOBAL DEFAULT 10 magma_v8_smoke\n"
+    )
 
 
 class MagmaProfileTest(unittest.TestCase):
@@ -38,9 +67,16 @@ class MagmaProfileTest(unittest.TestCase):
                         args = gn_arguments(target, pc, source)
                         entries = re.findall(r"^(\w+) = ([^\n]+)", args, re.MULTILINE)
                         self.assertEqual(len(entries), len(dict(entries)))
-                        listing = "\n\n".join(f"{name}\n    Current value = {value}" for name, value in entries)
+                        listing = gn_listing(args, target)
                         effective = validate_gn(listing, target, pc)
                         self.assertEqual(effective["v8_enable_pointer_compression"], pc == "1" and target != "android-arm")
+                        for name, value in TRIMMED_GN_ARGS.items():
+                            self.assertIs(effective[name], value)
+                        self.assertIs(effective["v8_enable_short_builtin_calls"], effective["v8_enable_pointer_compression"])
+                        self.assertIs(effective["v8_enable_external_code_space"], effective["v8_enable_pointer_compression"])
+                        self.assertEqual(effective["v8_control_flow_integrity"], target == "android-arm64")
+                        self.assertEqual(effective["arm_control_flow_integrity"],
+                                         {"android-arm64": "standard", "android-arm": None, "macos-arm64": "none"}[target])
                         self.assertIn("v8_enable_builtins_optimization = false", args)
                         self.assertIn("use_custom_libcxx = false", args)
                         if effective["v8_enable_pointer_compression"]:
@@ -55,6 +91,27 @@ class MagmaProfileTest(unittest.TestCase):
             profile.touch()
             self.assertIn("v8_enable_builtins_optimization = true", gn_arguments("android-arm", "1", source))
 
+    def test_every_pinned_gn_argument_blocks_a_regression(self):
+        with TemporaryDirectory() as directory:
+            target = "android-arm64"
+            args = gn_arguments(target, "1", Path(directory))
+            listing = gn_listing(args, target)
+            for name, value in validate_gn(listing, target, "1").items():
+                if not isinstance(value, bool) or name == "v8_control_flow_integrity":
+                    continue
+                with self.subTest(name=name):
+                    changed = args.replace(f"{name} = {str(value).lower()}\n",
+                                           f"{name} = {str(not value).lower()}\n")
+                    self.assertNotEqual(changed, args)
+                    with self.assertRaisesRegex(ValueError, name):
+                        validate_gn(gn_listing(changed, target), target, "1")
+            for name, value in (("v8_control_flow_integrity", "true"), ("arm_control_flow_integrity", '"standard"')):
+                with self.subTest(name=name):
+                    changed = listing.replace(
+                        f"{name}\n    Current value (from the default) = {value}", "")
+                    with self.assertRaisesRegex(ValueError, name):
+                        validate_gn(changed, target, "1")
+
     def test_both_shares_a_single_32_bit_build(self):
         builds, flavors = matrix("android-arm64,android-arm,macos-arm64", "both")
         self.assertEqual(flavors, ["on", "off"])
@@ -62,6 +119,28 @@ class MagmaProfileTest(unittest.TestCase):
         self.assertEqual([row["pc"] for row in builds if row["target"] == "android-arm"], ["off"])
         with self.assertRaisesRegex(ValueError, "distinct targets"):
             matrix("android-arm,android-arm", "true")
+
+    def test_only_android_arm64_gets_the_size_axis(self):
+        for selection, count in (("speed", 5), ("size", 5), ("both", 7)):
+            with self.subTest(selection=selection):
+                builds, _ = matrix(",".join(TARGETS), "both", selection)
+                self.assertEqual(len(builds), count)
+                self.assertEqual({row["target"] for row in builds if row["arm64_opt_mode"] == "size"},
+                                 {"android-arm64"} if selection != "speed" else set())
+        with self.assertRaisesRegex(ValueError, "arm64_opt_mode"):
+            matrix("android-arm64", "both", "fast")
+        with TemporaryDirectory() as directory:
+            src = Path(directory)
+            for mode in ("speed", "size"):
+                for pc in ("0", "1"):
+                    target = "android-arm64"
+                    with self.subTest(mode=mode, pc=pc):
+                        args = gn_arguments(target, pc, src, mode)
+                        flags = validate_gn(gn_listing(args, target), target, pc, mode)
+                        self.assertIs(flags["is_high_end_android"], mode == "speed")
+                        self.assertIs(flags["optimize_for_size"], mode == "size")
+                        with self.assertRaisesRegex(ValueError, "is_high_end_android"):
+                            validate_gn(gn_listing(args, target), target, pc, "size" if mode == "speed" else "speed")
 
     def test_plan_requires_both_modes_and_all_targets_to_publish(self):
         version = Version(VERSION, "a" * 40, "b" * 40)
@@ -73,15 +152,43 @@ class MagmaProfileTest(unittest.TestCase):
                 (["--targets", "android-arm64"], "false"),
                 (["--pointer-compression", "true"], "false"),
                 (["--pointer-compression", "false"], "false"),
+                (["--arm64-opt-mode", "size"], "false"),
+                (["--arm64-opt-mode", "both"], "true"),
             ):
                 with self.subTest(options=options):
                     output.write_text("")
-                    with patch("magma_config.resolve", return_value=version), \
+                    with patch("magma_config.load_magma_lock", return_value=version), \
+                            patch("magma_config.resolve") as resolve, \
                             patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}), \
                             patch.object(sys, "argv", ["magma_config.py", "plan", *options]):
                         magma_config_main()
                     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
                     self.assertEqual(values["full_matrix"], expected)
+                    self.assertEqual(values["lock"], version.lock())
+                    resolve.assert_not_called()
+
+    def test_magma_lock_parses_and_profile_defaults_use_separate_pins(self):
+        magma = load_magma_lock()
+        expected = Version.from_lock((ROOT / "versions/magma.lock").read_text().strip())
+        self.assertEqual(magma, expected)
+        self.assertRegex(magma.version, r"^\d+\.\d+\.\d+\.\d+$")
+        for profile in ("default", "magma"):
+            with self.subTest(profile=profile):
+                environment = {name: value for name, value in os.environ.items() if not name.startswith("V8_")}
+                environment |= {"V8_PROFILE": profile, "V8_TARGET": "android-arm64"}
+                lock = subprocess.check_output(
+                    ["bash", "-c", 'source scripts/build-config.sh && cat "$lock"'],
+                    cwd=ROOT, text=True, env=environment,
+                )
+                self.assertEqual(lock, (ROOT / f"versions/{profile}.lock").read_text())
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "magma.lock"
+            path.write_text(magma.lock() + "\n")
+            self.assertEqual(load_magma_lock(path), magma)
+            for malformed in ("", "15.9.128.62 abc def\n", magma.lock() + "\nextra\n"):
+                path.write_text(malformed)
+                with self.assertRaisesRegex(ValueError, "two full Git revisions"):
+                    load_magma_lock(path)
 
     def test_system_runtime_needs_no_d8_or_chromium_archives(self):
         with TemporaryDirectory() as directory:
@@ -98,21 +205,20 @@ class MagmaProfileTest(unittest.TestCase):
 
 
 class MagmaBundleTest(unittest.TestCase):
-    def package(self, root, target, pc):
+    def package(self, root, target, pc, *, mode="speed", historical=False, mac_bytes=None):
         package = root / target
         for directory in ("lib", "include", "licenses/third_party/example"):
             (package / directory).mkdir(parents=True)
         library = package / "lib/libv8_monolith.a"
-        library.write_bytes(target.encode())
+        library.write_bytes(mac_bytes if target == "macos-arm64" and mac_bytes else target.encode())
         (package / "include/v8.h").write_text("Public V8 interface\n")
         (package / "include/v8-gn.h").write_text(f"// {target}, pc={pc}\n")
-        for name in ("linked-inputs.txt", "consumer-link-elf.txt", "dependency-revisions.txt"):
+        for name in ("linked-inputs.txt", "dependency-revisions.txt"):
             (package / name).write_text(target + "\n")
         pointer_compression = str(int(pc))
-        args = gn_arguments(target, pointer_compression, root)
+        args = gn_arguments(target, pointer_compression, root, mode)
         (package / "args.gn").write_text(args)
-        effective = "\n\n".join(f"{name}\n    Current value = {value}"
-                                  for name, value in re.findall(r"^(\w+) = ([^\n]+)", args, re.MULTILINE))
+        effective = gn_listing(args, target)
         (package / "args.full.txt").write_text(effective)
         (package / "licenses/LICENSE").write_text("V8 notice\n")
         license_file = "licenses/third_party/example/LICENSE"
@@ -124,12 +230,22 @@ class MagmaBundleTest(unittest.TestCase):
                 "licenseFiles": {license_file: file_digest(package / license_file)},
             }},
         })
+        android = target.startswith("android-")
+        variant = {"arm64OptMode": mode} if target == "android-arm64" and not historical else {}
+        elf = {}
+        if android:
+            machine = "AArch64" if target == "android-arm64" else "ARM"
+            report = elf_report(machine)
+            (package / "consumer-link-elf.txt").write_text(report)
+            if not historical:
+                elf = check_magma_elf(report, machine)
         write_json(package / "consumer-link.json", {
             "status": "passed", "pointerCompression": pc, "archiveBytes": library.stat().st_size,
             "linkedThirdPartyCount": 1,
-            "mode": "android-shared-link" if target.startswith("android-") else "macos-native-js-wasm",
+            "mode": "android-shared-link" if android else "macos-native-js-wasm",
             "ndkVersion": NDK_VERSION, "androidApi": ANDROID_API,
             "pageSize": 16384 if target == "android-arm64" else 4096,
+            **variant, **elf,
         })
         write_json(package / "BUILD_INFO.json", {
             "profile": "magma", "target": target, "abis": [TARGETS[target]], "pointerCompression": pc,
@@ -137,7 +253,8 @@ class MagmaBundleTest(unittest.TestCase):
             "depotToolsRepository": DEPOT_REPOSITORY, "sourceTag": VERSION,
             "sourceRevision": "a" * 40, "depotToolsRevision": "b" * 40, "depsSha256": "c" * 64,
             "clang": "clang version 24", "ninja": "1.12.1", "gn": "2500",
-            "compatibilityNotes": [], "effectiveArgs": validate_gn(effective, target, pointer_compression),
+            "compatibilityNotes": [], **variant,
+            "effectiveArgs": validate_gn(effective, target, pointer_compression, mode, historical=historical),
         })
         return package
 
@@ -184,20 +301,34 @@ class MagmaBundleTest(unittest.TestCase):
                     Path("third_party/example/impl.cc"),
                 }})
 
-    def release_bundles(self, root, pcs=("on", "off"), mtime=1000):
+    def test_size_bundle_uses_same_consumer_directory_and_records_mode(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = self.package(root, "android-arm64", True, mode="size")
+            with self.assertRaisesRegex(ValueError, "optimization mode"):
+                assemble([package], root / "incorrect", "on")
+            output = root / "size"
+            assemble([package], output, "on", arm64_opt_mode="size")
+            self.assertTrue((output / "android/arm64-v8a/include/v8-gn.h").is_file())
+            info = json.loads((output / "BUILD_INFO.json").read_text())
+            self.assertEqual(info["targets"]["android-arm64"]["arm64OptMode"], "size")
+
+    def release_bundles(self, root, pcs=("on", "off"), *, historical=False, mac_bytes=None):
         bundles = root / "bundles"
         for pc in pcs:
             inputs = root / ("inputs-" + pc)
-            packages = [self.package(inputs, target, pc == "on" and target != "android-arm") for target in TARGETS]
+            packages = [
+                self.package(inputs, target, pc == "on" and target != "android-arm",
+                             historical=historical, mac_bytes=mac_bytes)
+                for target in TARGETS
+            ]
             stage = root / ("bundle-" + pc)
             assemble(packages, stage, pc, TARGETS)
-            os.utime(stage, (mtime, mtime))
             name = f"{TAG}-pc-{pc}"
             output = bundles / f"magma-pc-{pc}"
             output.mkdir(parents=True)
             archive = output / f"{name}.tar.gz"
-            with tarfile.open(archive, "w:gz") as stream:
-                stream.add(stage, arcname=name)
+            write_tar_gz(stage, archive, name)
             (output / f"{name}.sha256").write_text(f"{file_digest(archive)}  {archive.name}\n")
         return bundles
 
@@ -246,9 +377,11 @@ class MagmaBundleTest(unittest.TestCase):
     def test_complete_release_is_reused_after_a_rebuild(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            original = self.release_bundles(root / "original", mtime=1000)
-            current = self.release_bundles(root / "current", mtime=2000)
-            assets, digests, _ = bundle_pair(original, VERSION)
+            original = self.release_bundles(root / "original", historical=True)
+            current = self.release_bundles(root / "current", mac_bytes=b"rebuilt macOS V8")
+            assets, digests, _ = bundle_pair(original, VERSION, published=True)
+            with self.assertRaisesRegex(ValueError, "standard Android ARM64 speed bundle"):
+                bundle_pair(original, VERSION)
             _, rebuilt, _ = bundle_pair(current, VERSION)
             self.assertNotEqual(rebuilt, digests)
 
@@ -277,6 +410,92 @@ class ElfAlignmentTest(unittest.TestCase):
             check_elf(template.format(size="0x002000"), "AArch64", 16384)
         with self.assertRaisesRegex(ValueError, "PT_LOAD"):
             check_elf(template.format(size="0x004000").replace("0x4000", "0x1000"), "AArch64", 16384)
+
+    def test_magma_reports_unwind_and_sizes_for_both_abis(self):
+        for machine, unwind in (("AArch64", ".eh_frame"), ("ARM", ".ARM.exidx")):
+            with self.subTest(machine=machine):
+                report = elf_report(machine)
+                result = check_magma_elf(report, machine)
+                self.assertEqual(result["sectionBytes"], {".text": 0xabc, ".rodata": 16, unwind: 32})
+                self.assertEqual(result["dynamicExports"], ["magma_v8_smoke"])
+                for bad in (report.replace(unwind, ".other"), report.replace("000020 00", "000000 00")):
+                    with self.assertRaisesRegex(ValueError, re.escape(unwind)):
+                        check_magma_elf(bad, machine)
+
+    def test_magma_rejects_missing_probe_or_unexpected_visible_symbols(self):
+        report = elf_report("AArch64")
+        for altered in (
+            report.replace("magma_v8_smoke", "missing"),
+            report.replace("FUNC GLOBAL DEFAULT 10", "FUNC WEAK DEFAULT 10"),
+            report + "  4: 000042 32 FUNC GLOBAL DEFAULT 10 _ZN2v82V810InitializeEv\n",
+            report + "  4: 000042 32 OBJECT WEAK PROTECTED 8 _ZN15partition_alloc8testDataE\n",
+        ):
+            with self.assertRaisesRegex(ValueError, "Expected only magma_v8_smoke"):
+                check_magma_elf(altered, "AArch64")
+
+    def test_magma_rejects_c_and_cxx_allocator_interceptors(self):
+        report = elf_report("AArch64")
+        for symbol in ("malloc", "free", "calloc", "realloc", "_Znwm", "_Znaj", "_ZdlPv", "_ZdaPvm",
+                       "aligned_alloc", "posix_memalign"):
+            with self.subTest(symbol=symbol), self.assertRaisesRegex(ValueError, f"interceptor.*{symbol}"):
+                check_magma_elf(report + f"  4: 000042 32 FUNC WEAK DEFAULT 10 {symbol}@@LIBC\n", "AArch64")
+
+
+class MagmaArchiveTest(unittest.TestCase):
+    def test_tar_sha_is_stable_across_file_order_timestamps_and_output_names(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            digests = []
+            for index, names in enumerate((["z", "lib/a", "lib/long/" + "a" * 150],
+                                           ["lib/long/" + "a" * 150, "lib/a", "z"])):
+                stage = root / f"stage-{index}"
+                for relative in names:
+                    path = stage / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(relative)
+                    path.chmod(0o600 if index == 0 else 0o644)
+                for path in (stage, *stage.rglob("*")):
+                    os.utime(path, (1000 + index, 2000 + index))
+                archive = root / f"out-{index}.tar.gz"
+                write_tar_gz(stage, archive, "sdk")
+                digests.append(file_digest(archive))
+                self.assertEqual(archive.read_bytes()[4:8], b"\0" * 4)
+                with tarfile.open(archive, "r:gz") as stream:
+                    self.assertEqual(stream.getnames(), sorted(stream.getnames()))
+                    for member in stream:
+                        self.assertEqual((member.mtime, member.uid, member.gid, member.uname, member.gname),
+                                         (0, 0, 0, "", ""))
+            self.assertEqual(*digests)
+
+
+class MagmaUpdateCheckTest(unittest.TestCase):
+    def test_update_comparison_uses_numeric_patches_and_v8_branch(self):
+        locked = Version("15.9.128.62", "a" * 40, "b" * 40)
+        for available, expected in (
+            ("15.9.128.52", None), ("15.9.128.62", None), ("15.9.128.103", "同分支稳定补丁"),
+            ("15.9.129", "新版稳定 V8"), ("15.10.3", "新版稳定 V8"), ("15.8.999.999", None),
+        ):
+            with self.subTest(available=available):
+                self.assertEqual(update_kind(locked, Version(available, "c" * 40, "d" * 40)), expected)
+
+    def test_issue_is_created_once_and_edited_as_the_stable_version_changes(self):
+        body = f"{MARKER}\n\nUpdate\n"
+        label_missing = HTTPError("https://api.github.com/", 404, "missing", None, None)
+        self.addCleanup(label_missing.close)
+        with patch("check_magma_v8_updates.github", side_effect=[label_missing, []]), \
+                patch("check_magma_v8_updates.write_issue_api") as write:
+            upsert_issue(REPOSITORY, body)
+            create_label, create_issue = [call.args for call in write.call_args_list]
+            self.assertEqual(create_label[:2], ("POST", f"repos/{REPOSITORY}/labels"))
+            self.assertEqual(create_issue, ("POST", f"repos/{REPOSITORY}/issues",
+                                            {"title": TITLE, "body": body, "labels": [LABEL]}))
+        issue = {"number": 12, "title": TITLE, "body": body}
+        with patch("check_magma_v8_updates.github", side_effect=[{}, [issue], {}, [issue]]), \
+                patch("check_magma_v8_updates.write_issue_api") as write:
+            upsert_issue(REPOSITORY, body)
+            upsert_issue(REPOSITORY, body + "New patch\n")
+            write.assert_called_once_with("PATCH", f"repos/{REPOSITORY}/issues/12",
+                                          {"title": TITLE, "body": body + "New patch\n"})
 
 
 if __name__ == "__main__":
