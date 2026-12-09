@@ -200,7 +200,10 @@ jobs:
               suffix=""
               if [[ "$target" == android-arm ]]; then flavor=off; fi
               if [[ "$target" == android-arm64 && "$mode" == size ]]; then suffix=-size; fi
-              files=(inputs/magma-target-"$target"-pc-"$flavor""$suffix"/*.tar.gz)
+              artifact="inputs/magma-target-$target-pc-$flavor$suffix"
+              # download-artifact flattens the destination when a pattern matches one artifact.
+              if [[ ! -d "$artifact" ]]; then artifact=inputs; fi
+              files=("$artifact"/*.tar.gz)
               test "${#files[@]}" -eq 1 && test -f "${files[0]}"
               archives+=("${files[0]}")
             done

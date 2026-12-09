@@ -313,6 +313,19 @@ class MagmaBundleTest(unittest.TestCase):
             info = json.loads((output / "BUILD_INFO.json").read_text())
             self.assertEqual(info["targets"]["android-arm64"]["arm64OptMode"], "size")
 
+    def test_bundle_sha_is_independent_of_target_package_order(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs = [self.package(root, target, False) for target in TARGETS]
+            archives = []
+            for index, packages in enumerate((inputs, list(reversed(inputs)))):
+                stage = root / f"bundle-{index}"
+                assemble(packages, stage, "off", TARGETS)
+                archive = root / f"bundle-{index}.tar.gz"
+                write_tar_gz(stage, archive, "sdk")
+                archives.append(file_digest(archive))
+            self.assertEqual(*archives)
+
     def release_bundles(self, root, pcs=("on", "off"), *, historical=False, mac_bytes=None):
         bundles = root / "bundles"
         for pc in pcs:

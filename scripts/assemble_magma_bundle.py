@@ -193,7 +193,7 @@ def assemble(packages, destination, pc, requested=None, arm64_opt_mode="speed"):
         encoding="utf-8",
     )
     deps = destination / "dependency-revisions.txt"
-    deps.write_text("\n".join(revisions), encoding="utf-8")
+    deps.write_text("\n".join(sorted(revisions)), encoding="utf-8")
     info_file = destination / "BUILD_INFO.json"
     write_json(info_file, receipt | {
         "profile": "magma", "pointerCompression": pc == "on",
@@ -247,8 +247,9 @@ def verify_bundle(root):
 
 
 def summary(metrics, pc, arm64_opt_mode):
+    variant = f" · Android ARM64 {arm64_opt_mode}" if "android-arm64" in metrics else ""
     heading = [
-        f"### Magma pc-{pc} · Android ARM64 {arm64_opt_mode}", "",
+        f"### Magma pc-{pc}{variant}", "",
         "| Target | Archive bytes | Stripped .so bytes | .text | .rodata | .eh_frame | .ARM.exidx "
         "| Pointer compression | LOAD and RELRO | Third-party |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |",
