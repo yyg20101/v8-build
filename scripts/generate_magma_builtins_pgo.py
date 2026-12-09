@@ -141,7 +141,9 @@ def generate(work, lock, pointer_compression, mode, destination, jobs):
         raise ValueError("The d8 workload did not finish with clean output")
     if not raw.is_file() or raw.stat().st_size == 0:
         raise ValueError("Instrumented d8 did not emit raw builtin counters")
-    profile = build / "candidate.profile"
+    # GN expects out/ inputs to have a generator dependency. Use a source input
+    # outside that directory, just as the production build does.
+    profile = work / "candidate.profile"
     run_logged([sys.executable, source / "tools/builtins-pgo/get_hints.py", raw, profile],
                source, logs / "get-hints.log")
     stats = profile_stats(profile)
