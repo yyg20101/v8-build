@@ -1,5 +1,5 @@
 name: Build V8 for Magma
-run-name: Magma V8 · ${{ inputs.version || 'locked' }} · PC ${{ inputs.pointer_compression }} · ARM64 ${{ inputs.arm64_opt_mode }}
+run-name: Magma V8 · ${{ inputs.version || 'locked' }} · PC ${{ inputs.pointer_compression }} · ARM64 ${{ inputs.arm64_opt_mode }} · PGO ${{ inputs.builtins_pgo }}
 
 on:
   workflow_dispatch:
@@ -22,6 +22,11 @@ on:
         type: choice
         options: [speed, size, both]
         default: speed
+      builtins_pgo:
+        description: Android ARM64 builtins PGO (auto uses a verified profile, off builds a control)
+        type: choice
+        options: [auto, 'off']
+        default: auto
       publish_release:
         description: Automatically publish a complete, verified PC-on and PC-off pair
         type: boolean
@@ -72,6 +77,7 @@ jobs:
       V8_PROFILE: magma
       V8_POINTER_COMPRESSION: ${{ matrix.pc == 'on' && '1' || '0' }}
       V8_ARM64_OPT_MODE: ${{ matrix.arm64_opt_mode }}
+      V8_BUILTINS_PGO: ${{ inputs.builtins_pgo }}
       SCCACHE_CACHE_SIZE: 4G
       SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
     steps:
@@ -121,10 +127,11 @@ jobs:
         with:
           path: ${{ runner.temp }}/v8-work
           key: >-
-            ${{ format('magma-build-{0}-{1}-{2}-{3}-{4}-{5}-{6}', runner.arch, matrix.target,
-                matrix.pc, matrix.arm64_opt_mode, steps.xcode.outputs.build, steps.pin.outputs.hash,
+            ${{ format('magma-build-{0}-{1}-{2}-{3}-{4}-{5}-{6}-{7}', runner.arch, matrix.target,
+                matrix.pc, matrix.arm64_opt_mode, inputs.builtins_pgo, steps.xcode.outputs.build, steps.pin.outputs.hash,
                 hashFiles('args/magma/*.gn', 'patches/magma/*.patch', 'scripts/magma_config.py',
-                          'scripts/build-config.sh', 'scripts/build-v8.sh')) }}
+                          'scripts/magma_builtins_pgo.py', 'scripts/build-config.sh', 'scripts/build-v8.sh',
+                          'profiles/magma/**/*.profile', 'profiles/magma/**/*.lock.json')) }}
       - name: Restore C++ compiler cache
         id: compiler-cache
         if: steps.compiled.outputs.cache-hit != 'true'
@@ -144,7 +151,7 @@ jobs:
       - name: Upload target package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: magma-target-${{ matrix.target }}-pc-${{ matrix.pc }}${{ matrix.arm64_opt_mode == 'size' && '-size' || '' }}
+          name: magma-target-${{ matrix.target }}-pc-${{ matrix.pc }}${{ matrix.arm64_opt_mode == 'size' && '-size' || '' }}${{ inputs.builtins_pgo == 'off' && '-pgo-off' || '' }}
           path: dist/
           if-no-files-found: error
           compression-level: 0
@@ -153,8 +160,10 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: magma-diagnosis-${{ matrix.target }}-pc-${{ matrix.pc }}${{ matrix.arm64_opt_mode == 'size' && '-size' || '' }}
-          path: ${{ runner.temp }}/v8-work/v8/out/${{ matrix.target }}/args*
+          name: magma-diagnosis-${{ matrix.target }}-pc-${{ matrix.pc }}${{ matrix.arm64_opt_mode == 'size' && '-size' || '' }}${{ inputs.builtins_pgo == 'off' && '-pgo-off' || '' }}
+          path: |
+            ${{ runner.temp }}/v8-work/v8/out/${{ matrix.target }}/args*
+            ${{ runner.temp }}/v8-work/v8/out/${{ matrix.target }}/builtins-pgo.json
           if-no-files-found: ignore
           retention-days: 7
       - name: Save compiled workspace for a packaging retry
@@ -184,16 +193,19 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         if: matrix.pc == 'on' && contains(format(',{0},', needs.plan.outputs.targets), ',android-arm,')
         with:
-          name: magma-target-android-arm-pc-off
-          path: inputs/magma-target-android-arm-pc-off
+          name: magma-target-android-arm-pc-off${{ inputs.builtins_pgo == 'off' && '-pgo-off' || '' }}
+          path: inputs/magma-target-android-arm-pc-off${{ inputs.builtins_pgo == 'off' && '-pgo-off' || '' }}
       - name: Check the lock and assemble the SDK
         env:
           TARGETS: ${{ needs.plan.outputs.targets }}
           PC: ${{ matrix.pc }}
+          PGO: ${{ inputs.builtins_pgo }}
           OPT_MODES: ${{ join(fromJSON(needs.plan.outputs.arm64_modes), ' ') }}
         run: |
           IFS=, read -r -a targets <<< "$TARGETS"
           read -r -a modes <<< "$OPT_MODES"
+          pgo_suffix=""
+          if [[ "$PGO" == off ]]; then pgo_suffix=-pgo-off; fi
           for mode in "${modes[@]}"; do
             archives=()
             for target in "${targets[@]}"; do
@@ -201,7 +213,7 @@ jobs:
               suffix=""
               if [[ "$target" == android-arm ]]; then flavor=off; fi
               if [[ "$target" == android-arm64 && "$mode" == size ]]; then suffix=-size; fi
-              artifact="inputs/magma-target-$target-pc-$flavor$suffix"
+              artifact="inputs/magma-target-$target-pc-$flavor$suffix$pgo_suffix"
               # download-artifact flattens the destination when a pattern matches one artifact.
               if [[ ! -d "$artifact" ]]; then artifact=inputs; fi
               files=("$artifact"/*.tar.gz)
@@ -209,13 +221,13 @@ jobs:
               archives+=("${files[0]}")
             done
             python3 scripts/assemble_magma_bundle.py --targets "$TARGETS" --output "dist/$mode" \
-              --pc "$PC" --arm64-opt-mode "$mode" "${archives[@]}"
+              --pc "$PC" --arm64-opt-mode "$mode" --builtins-pgo "$PGO" "${archives[@]}"
           done
       - name: Upload standard Magma bundle
         if: contains(fromJSON(needs.plan.outputs.arm64_modes), 'speed')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: magma-pc-${{ matrix.pc }}
+          name: magma-pc-${{ matrix.pc }}${{ inputs.builtins_pgo == 'off' && '-pgo-off' || '' }}
           path: dist/speed/
           if-no-files-found: error
           compression-level: 0
@@ -224,7 +236,7 @@ jobs:
         if: contains(fromJSON(needs.plan.outputs.arm64_modes), 'size')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: magma-pc-${{ matrix.pc }}-size
+          name: magma-pc-${{ matrix.pc }}-size${{ inputs.builtins_pgo == 'off' && '-pgo-off' || '' }}
           path: dist/size/
           if-no-files-found: error
           compression-level: 0
@@ -234,7 +246,7 @@ jobs:
     name: Publish the separate Magma release
     needs: [plan, assemble]
     if: >-
-      inputs.publish_release && needs.plan.outputs.full_matrix == 'true' &&
+      inputs.publish_release && inputs.builtins_pgo == 'auto' && needs.plan.outputs.full_matrix == 'true' &&
       needs.assemble.result == 'success' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04

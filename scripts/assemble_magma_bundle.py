@@ -11,6 +11,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 
 from magma_archive import write_tar_gz
+from magma_builtins_pgo import PGO_MODES
 from magma_config import ARM64_OPT_MODES, DEPOT_REPOSITORY, TARGETS, V8_REPOSITORY
 from magma_provenance import file_digest, write_json
 from v8_version import VERSION
@@ -111,7 +112,7 @@ def extract_package(archive, directory, *, checksum_file=None):
     return directory / name
 
 
-def assemble(packages, destination, pc, requested=None, arm64_opt_mode="speed"):
+def assemble(packages, destination, pc, requested=None, arm64_opt_mode="speed", builtins_pgo="auto"):
     destination.mkdir()
     metadata, components, platforms, revisions, metrics = {}, {}, {}, [], {}
     receipt, patches = None, None
@@ -141,6 +142,10 @@ def assemble(packages, destination, pc, requested=None, arm64_opt_mode="speed"):
             info.get("arm64OptMode", "speed"), link.get("arm64OptMode", "speed")
         ) != (arm64_opt_mode, arm64_opt_mode):
             raise ValueError("Android ARM64 package does not match the requested optimization mode")
+        if target == "android-arm64":
+            pgo = info.get("builtinsPgo", {})
+            if pgo.get("requested", "auto") != builtins_pgo or link.get("builtinsPgo", {}) != pgo:
+                raise ValueError("Android ARM64 package does not match the requested builtins PGO mode")
         metrics[target] = link
         for relative, expected in package_licenses(package, link).items():
             notice = destination / NOTICE / Path(relative).relative_to("licenses")
@@ -183,7 +188,7 @@ def assemble(packages, destination, pc, requested=None, arm64_opt_mode="speed"):
             "clang", "gn", "ninja", "pointerCompression", "effectiveArgs", "compatibilityNotes",
         )}
         if target == "android-arm64":
-            metadata[target].update({name: info[name] for name in ("arm64OptMode", "v8OptimizationFlag")
+            metadata[target].update({name: info[name] for name in ("arm64OptMode", "v8OptimizationFlag", "builtinsPgo")
                                      if name in info})
 
     if not receipt or (requested is not None and set(components) != set(requested)) or (
@@ -257,8 +262,8 @@ def summary(metrics, pc, arm64_opt_mode):
     heading = [
         f"### Magma pc-{pc}{variant}", "",
         "| Target | Archive bytes | Stripped .so bytes | .text | .rodata | .eh_frame | .ARM.exidx "
-        "| Pointer compression | LOAD and RELRO | Third-party |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |",
+        "| Pointer compression | Builtins PGO | LOAD and RELRO | Third-party |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: |",
     ]
     for target, link in sorted(metrics.items()):
         aligned = ("Native JS/Wasm passed" if "pageSize" not in link else
@@ -267,7 +272,8 @@ def summary(metrics, pc, arm64_opt_mode):
         sections = link.get("sectionBytes", {})
         sizes = " | ".join(str(sections.get(name, "—")) for name in (".text", ".rodata", ".eh_frame", ".ARM.exidx"))
         heading.append(f"| {target} | {link['archiveBytes']} | {link.get('strippedSharedObjectBytes', '—')} | "
-                       f"{sizes} | {str(link['pointerCompression']).lower()} | {aligned} | "
+                       f"{sizes} | {str(link['pointerCompression']).lower()} | "
+                       f"{link.get('builtinsPgo', {}).get('status', '—')} | {aligned} | "
                        f"{link['linkedThirdPartyCount']} |")
     return "\n".join(heading) + "\n"
 
@@ -278,6 +284,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--pc", choices=("on", "off"), required=True)
     parser.add_argument("--arm64-opt-mode", choices=ARM64_OPT_MODES, default="speed")
+    parser.add_argument("--builtins-pgo", choices=PGO_MODES, default="auto")
     parser.add_argument("--targets", help="Comma-separated list of required targets")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -287,11 +294,13 @@ def main():
         packages = [extract_package(path, workspace / str(index)) if path.is_file() else path
                     for index, path in enumerate(args.packages)]
         staging = workspace / "bundle"
-        metrics = assemble(packages, staging, args.pc, requested, args.arm64_opt_mode)
+        metrics = assemble(packages, staging, args.pc, requested, args.arm64_opt_mode, args.builtins_pgo)
         version = load_json(staging / "BUILD_INFO.json")["sourceTag"]
         subset = "" if set(metrics) == set(TARGETS) else "-" + "_".join(sorted(metrics))
         variant = "-size" if args.arm64_opt_mode == "size" else ""
         base = f"v8-{version}-magma-pc-{args.pc}{subset}{variant}"
+        if args.builtins_pgo == "off":
+            base += "-pgo-off"
         archive = args.output / f"{base}.tar.gz"
         write_tar_gz(staging, archive, base)
         (args.output / f"{base}.sha256").write_text(f"{file_digest(archive)}  {archive.name}\n", encoding="utf-8")

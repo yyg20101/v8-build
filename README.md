@@ -149,3 +149,11 @@ Android 的 official 构建关闭 Chromium 的资源允许列表生成，保留�
 本地校验运行 `python3 -m unittest discover -s tests -v`。Linux x86_64 上可用 `V8_PROFILE=magma V8_TARGET=android-arm64 V8_ARM64_OPT_MODE=size scripts/build-v8.sh` 编译并执行打包验收。CI 比较可选择 `arm64_opt_mode=both`、`pointer_compression=both` 和 `publish_release=false`。
 
 **Check Magma V8 updates** 每周比较 Chrome Android Stable 使用的 V8 与生产锁。发现更高版本时创建或更新带 `security-check` 标签的跟踪 Issue，由维护者核对适用 CVE 并决定是否更新。可运行 `python3 scripts/check_magma_v8_updates.py --dry-run` 查看巡检结果。[版本巡检工作流](https://github.com/yyg20101/v8-build/actions/workflows/check-magma-v8-updates.yml)
+
+### Android ARM64 Builtins PGO
+
+**Generate Magma ARM64 builtins PGO** 从 `versions/magma.lock` 读取源码锁，默认分别采样 PC-on 和 PC-off 的 `speed` 配置。工作流用 Android ARM64 快照工具链构建带埋点的 simulator `d8`，运行仓库内的 JS/Wasm workload，再由锁定 V8 的 `get_hints.py` 转换计数。只有正式 Android `mksnapshot` 通过严格图哈希校验，且生成的内建函数顺序确实被 C3 改变，才上传可入库的 profile。 [采样工作流](https://github.com/yyg20101/v8-build/actions/workflows/generate-magma-builtins-pgo.yml)
+
+将通过验收的 `profiles/magma/<major.minor>/arm64-pc-<on|off>.profile` 和相邻的 `.lock.json` 一起提交。构建按 V8 完整版本与提交、depot_tools、PC 配置、GN 与补丁指纹以及 SHA-256 选择 profile。缺失或校验不匹配时继续构建，并在 `BUILD_INFO.json` 记录原因。
+
+真机对照在 **Build V8 for Magma** 运行两次，保留同一个 `version`、`pointer_compression` 和 `arm64_opt_mode`，分别选择 `builtins_pgo=auto` 与 `builtins_pgo=off`，并将两次的 `publish_release` 设为 `false`。确认 `auto` 包的 `targets.android-arm64.builtinsPgo.enabled` 为 `true`。对照包带 `-pgo-off` 后缀，在同一设备上比较冷启动与帧时间。 [Magma 工作流](https://github.com/yyg20101/v8-build/actions/workflows/build-magma.yml)

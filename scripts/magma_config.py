@@ -209,6 +209,7 @@ def main():
     check.add_argument("pointer_compression", choices=("0", "1"))
     check.add_argument("args", type=Path)
     check.add_argument("--arm64-opt-mode", choices=ARM64_OPT_MODES, default="speed")
+    check.add_argument("--pgo-receipt", type=Path)
     optimization = command.add_parser("check-optimization")
     optimization.add_argument("cflags", type=Path)
     optimization.add_argument("arm64_opt_mode", choices=ARM64_OPT_MODES)
@@ -226,7 +227,10 @@ def main():
                 write_json(options.pgo_receipt, receipt)
         print(arguments, end="")
     elif options.command == "check":
-        validate_gn(options.args.read_text(), options.target, options.pointer_compression, options.arm64_opt_mode)
+        listing = options.args.read_text(encoding="utf-8")
+        validate_gn(listing, options.target, options.pointer_compression, options.arm64_opt_mode)
+        if options.pgo_receipt and options.target == "android-arm64":
+            validate_pgo_gn(listing, json.loads(options.pgo_receipt.read_text(encoding="utf-8")))
     elif options.command == "patch":
         apply_source_patch(options.source)
     elif options.command == "check-optimization":

@@ -26,6 +26,8 @@ def inspect_bundle(root, version, pc, *, published=False):
             or set(lock["components"]) != {*TARGETS, "android-include", "macos-include"}):
         raise ValueError(f"{root.name}: publication requires all Magma ABIs")
     arm64 = info["targets"]["android-arm64"]
+    if arm64.get("builtinsPgo", {}).get("requested", "auto") != "auto":
+        raise ValueError("The Magma release requires the standard builtins PGO selection")
     historical = published and "arm64OptMode" not in arm64
     if not historical and arm64.get("arm64OptMode") != "speed":
         raise ValueError("The Magma release requires the standard Android ARM64 speed bundle")

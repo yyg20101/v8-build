@@ -102,7 +102,8 @@ if [[ "$profile" == magma ]]; then
   # Keep the pinned gclient dependency graph and runhooks for GN generation.
   (cd "$scratch" && gclient revinfo --actual) > "$out/dependency-revisions.txt"
   python3 "$root/scripts/magma_config.py" args "$target" "$pointer_compression" "$PWD" \
-    --arm64-opt-mode "$arm64_opt_mode" > "$out/args.gn"
+    --arm64-opt-mode "$arm64_opt_mode" --version-lock "$lock" --builtins-pgo "$builtins_pgo" \
+    --pgo-receipt "$out/builtins-pgo.json" > "$out/args.gn"
 else
   case "$target" in
   android-*)
@@ -146,7 +147,7 @@ v8_gn gen "$out" --fail-on-unused-args
 if [[ "$profile" == magma ]]; then
   v8_gn args "$out" --list > "$out/args.full.txt"
   python3 "$root/scripts/magma_config.py" check "$target" "$pointer_compression" "$out/args.full.txt" \
-    --arm64-opt-mode "$arm64_opt_mode"
+    --arm64-opt-mode "$arm64_opt_mode" --pgo-receipt "$out/builtins-pgo.json"
   if [[ "$target" == android-arm64 ]]; then
     v8_gn desc "$out" //:v8_base_without_compiler cflags > "$out/args.core-cflags.txt"
     python3 "$root/scripts/magma_config.py" check-optimization "$out/args.core-cflags.txt" "$arm64_opt_mode"

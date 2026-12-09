@@ -1,6 +1,7 @@
 """Package and test a single Magma V8 target."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import platform
@@ -12,9 +13,10 @@ from tempfile import TemporaryDirectory
 
 from check_android_elf import MAGMA_EXPORT, check_magma_elf
 from magma_archive import write_tar_gz
+from magma_builtins_pgo import PGO_MODES
 from magma_config import (
     ANDROID_API, ARM64_OPT_MODES, DEPOT_REPOSITORY, NDK_VERSION, ROOT, TARGETS, V8_REPOSITORY, validate_gn,
-    validate_arm64_optimization,
+    validate_arm64_optimization, validate_pgo_gn,
 )
 from magma_provenance import file_digest, output, source_patch_receipt, trace_archive, verify_source_patch, write_json
 from v8_version import Version
@@ -99,7 +101,7 @@ def smoke_test(package, target, scratch, pointer_compression):
     }
 
 
-def package_target(work, target, version, pointer_compression, arm64_opt_mode="speed"):
+def package_target(work, target, version, pointer_compression, arm64_opt_mode="speed", builtins_pgo="auto"):
     source = work / "v8"
     build = source / f"out/{target}"
     gn = source / f"buildtools/{'linux64' if target.startswith('android-') else 'mac'}/gn"
@@ -114,6 +116,8 @@ def package_target(work, target, version, pointer_compression, arm64_opt_mode="s
     name = f"v8-{version.version}-magma-{target}-pc-{'on' if enabled else 'off'}"
     if arm64_opt_mode == "size":
         name += "-size"
+    if builtins_pgo == "off":
+        name += "-pgo-off"
     variant = {}
     if target == "android-arm64":
         opt_flag = validate_arm64_optimization((build / "args.core-cflags.txt").read_text(), arm64_opt_mode)
@@ -128,7 +132,18 @@ def package_target(work, target, version, pointer_compression, arm64_opt_mode="s
         shutil.copyfile(source / f"out/sdk-{target}/gen/include/v8-gn.h", package / "include/v8-gn.h")
         for filename in ("args.gn", "args.full.txt", "dependency-revisions.txt"):
             shutil.copyfile(build / filename, package / filename)
-        effective = validate_gn((package / "args.full.txt").read_text(), target, pointer_compression, arm64_opt_mode)
+        listing = (package / "args.full.txt").read_text()
+        effective = validate_gn(listing, target, pointer_compression, arm64_opt_mode)
+        if target == "android-arm64":
+            receipt_path = build / "builtins-pgo.json"
+            if receipt_path.is_file():
+                pgo = json.loads(receipt_path.read_text(encoding="utf-8"))
+            else:
+                pgo = {"requested": builtins_pgo, "status": "previously-built-without-profile", "enabled": False}
+            if pgo["requested"] != builtins_pgo:
+                raise ValueError("Builtins PGO mode does not match the compiled workspace")
+            validate_pgo_gn(listing, pgo)
+            variant["builtinsPgo"] = pgo
         subprocess.run(
             [sys.executable, ROOT / "scripts/package-runtime.py", build, scratch / "link.txt", llvm / "llvm-ar",
              package / "lib/libv8_runtime.a", scratch / "driver-flags.txt", target, "--system-runtime"], check=True,
@@ -168,6 +183,8 @@ def package_target(work, target, version, pointer_compression, arm64_opt_mode="s
             print(f"### {name}\n", file=stream)
             if target == "android-arm64":
                 print(f"V8 core optimization {link['v8OptimizationFlag']}\n", file=stream)
+                pgo = link["builtinsPgo"]
+                print(f"ARM64 builtins PGO {pgo['requested']} · {pgo['status']}\n", file=stream)
             print("| Stripped .so (bytes) | .text | .rodata | .eh_frame | .ARM.exidx |", file=stream)
             print("| ---: | ---: | ---: | ---: | ---: |", file=stream)
             print(f"| {link['strippedSharedObjectBytes']} | {sections['.text']} | {sections['.rodata']} | "
@@ -184,6 +201,7 @@ if __name__ == "__main__":
     parser.add_argument("lock", type=Path)
     parser.add_argument("pointer_compression", choices=("0", "1"))
     parser.add_argument("--arm64-opt-mode", choices=ARM64_OPT_MODES, default="speed")
+    parser.add_argument("--builtins-pgo", choices=PGO_MODES, default="auto")
     args = parser.parse_args()
     package_target(args.work.resolve(), args.target, Version.from_lock(args.lock.read_text().strip()),
-                   args.pointer_compression, args.arm64_opt_mode)
+                   args.pointer_compression, args.arm64_opt_mode, args.builtins_pgo)

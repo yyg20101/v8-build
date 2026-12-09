@@ -16,11 +16,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from assemble_magma_bundle import NOTICE, assemble, header_tree, verify_bundle
 from check_android_elf import check_elf, check_magma_elf
 from check_magma_v8_updates import LABEL, MARKER, TITLE, update_kind, upsert_issue
+from generate_magma_builtins_pgo import c3_reordered, profile_stats
 from magma_archive import write_tar_gz
+from magma_builtins_pgo import configuration_digest, profile_identity, profile_path
 from magma_config import (
     ANDROID_API, DEPOT_REPOSITORY, NDK_VERSION, ROOT, TARGETS, V8_REPOSITORY,
-    TRIMMED_GN_ARGS, gn_arguments, load_magma_lock, main as magma_config_main, matrix, validate_arm64_optimization,
-    validate_gn,
+    TRIMMED_GN_ARGS, baseline_gn_arguments, build_configuration, gn_arguments, load_magma_lock,
+    main as magma_config_main, matrix, validate_arm64_optimization, validate_gn, validate_pgo_gn,
 )
 from magma_provenance import apply_source_patch, copy_licenses, file_digest, source_patch_receipt, verify_source_patch, write_json
 from publish_magma import bundle_pair, publish, release_notes
@@ -248,6 +250,106 @@ class MagmaProfileTest(unittest.TestCase):
             self.assertEqual(flags.read_text(), "")
 
 
+class MagmaBuiltinsPgoTest(unittest.TestCase):
+    version = Version(VERSION, "a" * 40, "b" * 40)
+
+    def profile(self, root, pc):
+        compression = "1" if pc == "on" else "0"
+        baseline = baseline_gn_arguments("android-arm64", compression, root)
+        profile = profile_path(root, self.version, pc)
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        profile.write_text("builtin_hash,ExampleBuiltin,456\n", encoding="utf-8")
+        lock = profile_identity(self.version, pc) | {
+            "sha256": file_digest(profile),
+            "configurations": {
+                "speed": {"configSha256": configuration_digest(baseline), "androidSnapshot": "passed",
+                          "reorderedBuiltins": 57},
+            },
+        }
+        write_json(profile.with_suffix(".lock.json"), lock)
+        return profile
+
+    def config(self, root, pc="on", **kwargs):
+        options = {"version": self.version, "profiles": root} | kwargs
+        return build_configuration("android-arm64", "1" if pc == "on" else "0", root, **options)
+
+    def test_each_pc_selects_its_verified_profile_with_an_absolute_path(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for pc in ("on", "off"):
+                profile = self.profile(root, pc)
+                args, pgo = self.config(root, pc)
+                self.assertEqual(profile.relative_to(root).as_posix(), f"15.9/arm64-pc-{pc}.profile")
+                self.assertEqual(args.count("v8_enable_builtins_optimization = true"), 1)
+                self.assertIn(f'v8_builtins_profiling_log_file = "{profile.resolve()}"', args)
+                self.assertIn("v8_enable_sandbox = false", args)
+                self.assertEqual((pgo["status"], pgo["sha256"]), ("enabled", file_digest(profile)))
+
+    def test_missing_profile_off_and_stale_version_generate_a_disabled_configuration(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            output, pgo = self.config(root)
+            self.assertIn("v8_enable_builtins_optimization = false", output)
+            self.assertEqual(pgo["status"], "missing")
+            profile = self.profile(root, "on")
+            for options, expected in (
+                ({"builtins_pgo": "off"}, "disabled"),
+                ({"version": Version("15.9.128.63", "c" * 40, "b" * 40)}, "version-or-target-mismatch"),
+                ({"version": Version(VERSION, "a" * 40, "c" * 40)}, "version-or-target-mismatch"),
+                ({"arm64_opt_mode": "size"}, "configuration-mismatch"),
+            ):
+                with self.subTest(expected=expected, options=options):
+                    output, pgo = self.config(root, **options)
+                    self.assertFalse(pgo["enabled"])
+                    self.assertEqual(pgo["status"], expected)
+                    self.assertIn("v8_enable_builtins_optimization = false", output)
+                    self.assertNotIn("v8_builtins_profiling_log_file", output)
+            profile.unlink()
+            self.assertEqual(self.config(root)[1]["status"], "missing")
+
+    def test_profile_checksum_and_snapshot_receipt_fail_closed(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            profile = self.profile(root, "on")
+            profile.write_text("tampered profile\n", encoding="utf-8")
+            args, receipt = self.config(root)
+            self.assertEqual(receipt["status"], "checksum-mismatch")
+            self.assertNotIn("v8_builtins_profiling_log_file", args)
+            profile = self.profile(root, "on")
+            lock_path = profile.with_suffix(".lock.json")
+            lock = json.loads(lock_path.read_text())
+            lock["configurations"]["speed"]["reorderedBuiltins"] = 0
+            write_json(lock_path, lock)
+            self.assertEqual(self.config(root)[1]["status"], "unverified")
+            lock_path.unlink()
+            self.assertEqual(self.config(root)[1]["status"], "missing-lock")
+
+    def test_sdk_receipt_is_checked_against_the_effective_snapshot_flags(self):
+        args = 'v8_enable_builtins_optimization = true\nv8_builtins_profiling_log_file = "/tmp/test.profile"\n'
+        args += "v8_enable_builtins_profiling = false\nv8_enable_builtins_reordering = true\n"
+        validate_pgo_gn(gn_listing(args, "android-arm64"), {"enabled": True})
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            validate_pgo_gn(gn_listing(args, "android-arm64"), {"enabled": False})
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            validate_pgo_gn(gn_listing(args.replace("reordering = true", "reordering = false"), "android-arm64"),
+                            {"enabled": True})
+
+    def test_profile_stats_and_c3_order_must_prove_a_real_change(self):
+        self.assertEqual(c3_reordered(["one", "two", "three"], ["three", "two", "one"]), 2)
+        with self.assertRaisesRegex(ValueError, "different sets"):
+            c3_reordered(["one", "two"], ["one", "three"])
+        with self.assertRaisesRegex(ValueError, "did not apply C3"):
+            c3_reordered(["one", "two"], ["one", "two"])
+        with TemporaryDirectory() as directory:
+            profile = Path(directory) / "test.profile"
+            profile.write_text("builtin_hash,Test,123\n")
+            with self.assertRaisesRegex(ValueError, "no usable builtin profile"):
+                profile_stats(profile)
+            with profile.open("a") as stream:
+                stream.write("builtin_count,Test,500\nblock_count,Test,0,500\nblock_hint,Test,0,1,1\n")
+            self.assertEqual(list(profile_stats(profile).values()), [1, 1, 1, 1])
+
+
 class MagmaBundleTest(unittest.TestCase):
     def package(self, root, target, pc, *, mode="speed", historical=False, mac_bytes=None):
         package = root / target
@@ -359,6 +461,20 @@ class MagmaBundleTest(unittest.TestCase):
             info = json.loads((output / "BUILD_INFO.json").read_text())
             self.assertEqual(info["targets"]["android-arm64"]["arm64OptMode"], "size")
             self.assertEqual(info["targets"]["android-arm64"]["v8OptimizationFlag"], "-Os")
+
+    def test_pgo_control_bundle_keeps_its_receipt_and_cannot_enter_standard_assembly(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = self.package(root, "android-arm64", False)
+            pgo = {"requested": "off", "status": "disabled", "enabled": False}
+            for name in ("BUILD_INFO.json", "consumer-link.json"):
+                path = package / name
+                write_json(path, json.loads(path.read_text()) | {"builtinsPgo": pgo})
+            with self.assertRaisesRegex(ValueError, "requested builtins PGO mode"):
+                assemble([package], root / "standard", "off")
+            assemble([package], root / "control", "off", builtins_pgo="off")
+            data = json.loads((root / "control" / "BUILD_INFO.json").read_text())
+            self.assertEqual(data["targets"]["android-arm64"]["builtinsPgo"], pgo)
 
     def test_bundle_sha_is_independent_of_target_package_order(self):
         with TemporaryDirectory() as directory:

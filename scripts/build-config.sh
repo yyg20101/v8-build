@@ -11,6 +11,7 @@ profile=${V8_PROFILE:-default}
 pointer_compression=${V8_POINTER_COMPRESSION:-1}
 build_d8=${V8_BUILD_D8:-0}
 arm64_opt_mode=${V8_ARM64_OPT_MODE:-speed}
+builtins_pgo=${V8_BUILTINS_PGO:-auto}
 default_lock=default
 case "$profile" in
   default) ;;
@@ -26,6 +27,10 @@ case "$profile" in
     fi
     if [[ "$arm64_opt_mode" != speed && ( "$target" != android-arm64 || "$arm64_opt_mode" != size ) ]]; then
       echo "V8_ARM64_OPT_MODE must be speed or, for Magma android-arm64, size." >&2
+      exit 1
+    fi
+    if [[ "$builtins_pgo" != auto && "$builtins_pgo" != off ]]; then
+      echo "V8_BUILTINS_PGO must be auto or off." >&2
       exit 1
     fi
     ;;
