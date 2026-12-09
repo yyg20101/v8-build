@@ -1,0 +1,27 @@
+{
+  "configurations": {
+    "speed": {
+      "androidSnapshot": "passed",
+      "configSha256": "02c5302409c8a474ddd96da98dd4f7750d43a87635cbd136f4564dc163c4e0f2",
+      "embeddedSha256": "a93a6cff690cb3e7f736a6613e7cc7fd168f3b9502fcc764b1c6de22d4dd9b23",
+      "reorderedBuiltins": 2206
+    }
+  },
+  "depotToolsRevision": "96a7c1418eedaa6bea333a8941e8a0078681b4d0",
+  "pointerCompression": "on",
+  "records": {
+    "block_count": 17693,
+    "block_hint": 115,
+    "builtin_count": 183,
+    "builtin_hash": 183
+  },
+  "schema": 1,
+  "sha256": "c0697ce9fd8502ce214a24908d20a17b4e6af99b51fb5938f1b155774b8e49a2",
+  "target": "android-arm64",
+  "trainingToolchain": "//build/toolchain/linux:clang_x64_v8_arm64",
+  "v8Revision": "c56036f4a51d2378a3a386dfeca4bdfb2967b792",
+  "v8Version": "15.9.128.62",
+  "workflowCommit": "384f5447ff0a8803649213ff3664840d4b32485f",
+  "workflowRun": "https://github.com/yyg20101/v8-build/actions/runs/48232886350",
+  "workloadSha256": "38ced58b51c3e3fad2a5e49216717125aeba850809e8abd154a34d594b3fbcc6"
+}
