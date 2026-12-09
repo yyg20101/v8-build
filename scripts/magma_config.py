@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 
-from magma_provenance import apply_source_patch
+from magma_builtins_pgo import PGO_MODES, PROFILE_ROOT, discover_profile, with_profile
+from magma_provenance import apply_source_patch, write_json
 from v8_version import Version, resolve
 
 
@@ -63,7 +65,7 @@ def check_selection(target, pointer_compression, arm64_opt_mode):
         raise ValueError("Invalid Magma target, V8_POINTER_COMPRESSION or V8_ARM64_OPT_MODE")
 
 
-def gn_arguments(target, pointer_compression, source, arm64_opt_mode="speed"):
+def baseline_gn_arguments(target, pointer_compression, source, arm64_opt_mode="speed"):
     check_selection(target, pointer_compression, arm64_opt_mode)
     configs = ROOT / "args/magma"
     names = ["common.gn"]
@@ -105,13 +107,42 @@ def gn_arguments(target, pointer_compression, source, arm64_opt_mode="speed"):
     )
 
 
-def validate_gn(arguments, target, pointer_compression, arm64_opt_mode="speed", *, historical=False):
-    check_selection(target, pointer_compression, arm64_opt_mode)
-    enabled = pointer_compression == "1" and target != "android-arm"
-    effective = dict(re.findall(
+def build_configuration(target, pointer_compression, source, arm64_opt_mode="speed", *,
+                        version=None, builtins_pgo="auto", profiles=PROFILE_ROOT):
+    arguments = baseline_gn_arguments(target, pointer_compression, source, arm64_opt_mode)
+    if target != "android-arm64":
+        return arguments, None
+    pc = "on" if pointer_compression == "1" else "off"
+    selected, summary = discover_profile(profiles, version, pc, arm64_opt_mode, arguments, builtins_pgo)
+    return with_profile(arguments, selected) if selected else arguments, summary
+
+
+def gn_arguments(target, pointer_compression, source, arm64_opt_mode="speed", **options):
+    return build_configuration(target, pointer_compression, source, arm64_opt_mode, **options)[0]
+
+
+def effective_gn_args(arguments):
+    return dict(re.findall(
         r"^(\w+)\n[ \t]+Current value(?: \(from the default\))? = ([^\n]+)",
         arguments, re.MULTILINE,
     ))
+
+
+def validate_pgo_gn(arguments, receipt):
+    flags = effective_gn_args(arguments)
+    enabled = receipt["enabled"]
+    selected = flags.get("v8_builtins_profiling_log_file", "").strip()
+    if (flags.get("v8_enable_builtins_optimization", "").strip() != str(enabled).lower()
+            or flags.get("v8_enable_builtins_profiling", "").strip() != "false"
+            or enabled != (selected not in ("", '""', '"default"'))
+            or (enabled and flags.get("v8_enable_builtins_reordering", "").strip() != "true")):
+        raise ValueError("Android ARM64 builtins PGO GN arguments disagree with the profile receipt")
+
+
+def validate_gn(arguments, target, pointer_compression, arm64_opt_mode="speed", *, historical=False):
+    check_selection(target, pointer_compression, arm64_opt_mode)
+    enabled = pointer_compression == "1" and target != "android-arm"
+    effective = effective_gn_args(arguments)
     required = {
         "is_official_build": True, "init_stack_vars_zero": True, "v8_monolithic_for_shared_library": True,
         "v8_enable_webassembly": True, "v8_enable_sparkplug": True, "v8_enable_maglev": True,
@@ -170,6 +201,9 @@ def main():
     args.add_argument("pointer_compression", choices=("0", "1"))
     args.add_argument("source", type=Path)
     args.add_argument("--arm64-opt-mode", choices=ARM64_OPT_MODES, default="speed")
+    args.add_argument("--builtins-pgo", choices=PGO_MODES, default="auto")
+    args.add_argument("--version-lock", type=Path)
+    args.add_argument("--pgo-receipt", type=Path)
     check = command.add_parser("check")
     check.add_argument("target", choices=TARGETS)
     check.add_argument("pointer_compression", choices=("0", "1"))
@@ -182,7 +216,15 @@ def main():
     patch.add_argument("source", type=Path)
     options = parser.parse_args()
     if options.command == "args":
-        print(gn_arguments(options.target, options.pointer_compression, options.source, options.arm64_opt_mode), end="")
+        version = load_magma_lock(options.version_lock) if options.version_lock else None
+        arguments, receipt = build_configuration(options.target, options.pointer_compression, options.source,
+                                                 options.arm64_opt_mode, version=version,
+                                                 builtins_pgo=options.builtins_pgo)
+        if receipt:
+            print(f"Android ARM64 builtins PGO ({options.builtins_pgo}): {receipt['status']}", file=sys.stderr)
+            if options.pgo_receipt:
+                write_json(options.pgo_receipt, receipt)
+        print(arguments, end="")
     elif options.command == "check":
         validate_gn(options.args.read_text(), options.target, options.pointer_compression, options.arm64_opt_mode)
     elif options.command == "patch":

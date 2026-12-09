@@ -58,11 +58,11 @@ if (( $# == 0 )); then
   mkdir -p "$root/.work"
   scratch=$(mktemp -d "$root/.work/v8-build.XXXXXXXX")
   trap 'rm -rf -- "$scratch"' EXIT
-elif [[ $# == 2 && "$1" == --compile-only ]]; then
+elif [[ $# == 2 && ( "$1" == --compile-only || "$1" == --prepare-only ) ]]; then
   mkdir -p -- "$2"
   scratch=$(cd -- "$2" && pwd)
 else
-  echo "Usage: $0 [--compile-only DIRECTORY]" >&2
+  echo "Usage: $0 [--compile-only DIRECTORY | --prepare-only DIRECTORY]" >&2
   exit 1
 fi
 
@@ -89,11 +89,17 @@ if [[ "$(git rev-parse HEAD)" != "$v8_revision" ]]; then
   exit 1
 fi
 
+if [[ "$profile" == magma ]]; then
+  python3 "$root/scripts/magma_config.py" patch "$PWD"
+fi
+if [[ "${1:-}" == --prepare-only ]]; then
+  exit 0
+fi
+
 out="out/$target"
 mkdir -p "$out"
 if [[ "$profile" == magma ]]; then
   # Keep the pinned gclient dependency graph and runhooks for GN generation.
-  python3 "$root/scripts/magma_config.py" patch "$PWD"
   (cd "$scratch" && gclient revinfo --actual) > "$out/dependency-revisions.txt"
   python3 "$root/scripts/magma_config.py" args "$target" "$pointer_compression" "$PWD" \
     --arm64-opt-mode "$arm64_opt_mode" > "$out/args.gn"

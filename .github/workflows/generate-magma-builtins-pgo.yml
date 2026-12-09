@@ -1,0 +1,75 @@
+name: Generate Magma ARM64 builtins PGO
+run-name: Magma builtins PGO · PC ${{ inputs.pointer_compression }} · ${{ inputs.arm64_opt_mode }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      pointer_compression:
+        description: Pointer compression in the instrumented and validation builds
+        type: choice
+        options: [both, 'on', 'off']
+        default: both
+      arm64_opt_mode:
+        description: Android ARM64 build configuration to validate
+        type: choice
+        options: [speed, size]
+        default: speed
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    name: Collect and validate ARM64 builtins · PC ${{ matrix.pc }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        pc: ${{ fromJSON(inputs.pointer_compression == 'both' && '["on","off"]' || format('["{0}"]', inputs.pointer_compression)) }}
+    env:
+      SCCACHE_CACHE_SIZE: 4G
+      SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Android V8 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libglib2.0-dev pkg-config xz-utils
+      - name: Hash the production source lock
+        id: lock
+        run: |
+          hash=$(sha256sum versions/magma.lock)
+          printf 'sha=%s\n' "${hash%% *}" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler cache
+        id: cache
+        uses: ./.github/actions/compiler-cache
+        with:
+          target: magma-pgo-pc-${{ matrix.pc }}-${{ inputs.arm64_opt_mode }}
+          lock_hash: ${{ steps.lock.outputs.sha }}
+      - name: Profile and check the Android mksnapshot and C3 order
+        env:
+          PC: ${{ matrix.pc }}
+          OPT_MODE: ${{ inputs.arm64_opt_mode }}
+          SCCACHE_DIR: ${{ runner.temp }}/v8-sccache
+          V8_USE_SCCACHE: ${{ steps.cache.outputs.enabled == 'true' && '1' || '0' }}
+        run: |
+          python3 scripts/generate_magma_builtins_pgo.py --pc "$PC" --arm64-opt-mode "$OPT_MODE" \
+            --work "$RUNNER_TEMP/magma-pgo-src" --output "$RUNNER_TEMP/magma-pgo-results"
+      - name: Upload verified profiles
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: magma-arm64-builtins-pgo-pc-${{ matrix.pc }}-${{ inputs.arm64_opt_mode }}
+          path: ${{ runner.temp }}/magma-pgo-results/profiles/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload profiling and snapshot logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: magma-arm64-builtins-pgo-logs-pc-${{ matrix.pc }}-${{ inputs.arm64_opt_mode }}
+          path: ${{ runner.temp }}/magma-pgo-results/logs/
+          if-no-files-found: ignore
+          retention-days: 14
