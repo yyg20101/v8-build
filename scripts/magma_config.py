@@ -84,7 +84,9 @@ def gn_arguments(target, pointer_compression, source, arm64_opt_mode="speed"):
     text = "\n".join((configs / name).read_text() for name in names)
     if target == "android-arm64":
         size = arm64_opt_mode == "size"
-        text += f"\nis_high_end_android = {str(not size).lower()}\noptimize_for_size = {str(size).lower()}\n"
+        text += (f"\nis_high_end_android = {str(not size).lower()}\n"
+                 f"optimize_for_size = {str(size).lower()}\n"
+                 f"v8_magma_android_arm64_size = {str(size).lower()}\n")
     if enabled:
         text += (
             "\n# Use PartitionAlloc internally without interposing the embedder's allocator.\n"
@@ -129,7 +131,8 @@ def validate_gn(arguments, target, pointer_compression, arm64_opt_mode="speed", 
         }
         if target == "android-arm64":
             required |= {"is_high_end_android": arm64_opt_mode == "speed",
-                         "optimize_for_size": arm64_opt_mode == "size"}
+                         "optimize_for_size": arm64_opt_mode == "size",
+                         "v8_magma_android_arm64_size": arm64_opt_mode == "size"}
     for name, value in (required | redlines).items():
         if effective.get(name, "").strip() != str(value).lower():
             raise ValueError(f"{target}: expected {name} = {str(value).lower()} in GN arguments")
@@ -143,6 +146,15 @@ def validate_gn(arguments, target, pointer_compression, arm64_opt_mode="speed", 
         required |= {"v8_control_flow_integrity": cfi == "true",
                      "arm_control_flow_integrity": json.loads(arm_cfi) if arm_cfi else None}
     return required
+
+
+def validate_arm64_optimization(cflags, mode):
+    optimizations = re.findall(r"(?<!\S)-O(?:[0-3sgz]|fast)(?!\S)", cflags)
+    effective = optimizations[-1] if optimizations else None
+    expected = ("-Os", "-Oz") if mode == "size" else ("-O2", "-O3")
+    if effective not in expected:
+        raise ValueError(f"Android ARM64 {mode}: expected V8 core optimization {expected}, got {effective}")
+    return effective
 
 
 def main():
@@ -163,6 +175,9 @@ def main():
     check.add_argument("pointer_compression", choices=("0", "1"))
     check.add_argument("args", type=Path)
     check.add_argument("--arm64-opt-mode", choices=ARM64_OPT_MODES, default="speed")
+    optimization = command.add_parser("check-optimization")
+    optimization.add_argument("cflags", type=Path)
+    optimization.add_argument("arm64_opt_mode", choices=ARM64_OPT_MODES)
     patch = command.add_parser("patch")
     patch.add_argument("source", type=Path)
     options = parser.parse_args()
@@ -172,6 +187,9 @@ def main():
         validate_gn(options.args.read_text(), options.target, options.pointer_compression, options.arm64_opt_mode)
     elif options.command == "patch":
         apply_source_patch(options.source)
+    elif options.command == "check-optimization":
+        flag = validate_arm64_optimization(options.cflags.read_text(), options.arm64_opt_mode)
+        print(f"Android ARM64 {options.arm64_opt_mode} V8 core optimization: {flag}")
     else:
         builds, flavors = matrix(options.targets, options.pointer_compression, options.arm64_opt_mode)
         targets = dict.fromkeys(build["target"] for build in builds)

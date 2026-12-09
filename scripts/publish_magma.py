@@ -9,7 +9,7 @@ from time import sleep
 
 from assemble_magma_bundle import DIRECTORIES, extract_package, load_json, source_receipt, verify_bundle
 from check_android_elf import check_magma_elf
-from magma_config import ANDROID_API, NDK_VERSION, TARGETS, validate_gn
+from magma_config import ANDROID_API, NDK_VERSION, TARGETS, validate_arm64_optimization, validate_gn
 from magma_provenance import file_digest, source_patch_receipt
 from v8_release import asset_digests, find_release, gh_release
 from v8_version import VERSION, github
@@ -52,6 +52,10 @@ def inspect_bundle(root, version, pc, *, published=False):
             verified = check_magma_elf((directory / "consumer-link-elf.txt").read_text(), machine)
             if any(link.get(key) != value for key, value in verified.items()):
                 raise ValueError(f"{root.name}: ELF report differs from the receipt for {target}")
+        if target == "android-arm64" and not published:
+            flag = validate_arm64_optimization(link.get("v8OptimizationFlag", ""), "speed")
+            if arm64.get("v8OptimizationFlag") != flag:
+                raise ValueError(f"{root.name}: V8 core optimization differs from the receipt")
     arm = DIRECTORIES["android-arm"] + "/libv8_monolith.a"
     return source_receipt(info), lock["components"]["android-arm"]["files"][arm]
 

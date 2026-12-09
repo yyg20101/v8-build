@@ -15,8 +15,11 @@ from v8_version import fetch
 
 LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT")
 TRANSLATION_UNITS = {".c", ".cc", ".cpp", ".m", ".mm", ".s", ".S", ".asm"}
-PATCH_PATH = Path("patches/magma/turbolev-no-cped.patch")
-SOURCE_PATCH = Path(__file__).resolve().parents[1] / PATCH_PATH
+ROOT = Path(__file__).resolve().parents[1]
+PATCHES = (
+    Path("patches/magma/android-arm64-size.patch"),
+    Path("patches/magma/turbolev-no-cped.patch"),
+)
 
 
 def file_digest(path):
@@ -33,21 +36,22 @@ def output(*command, cwd=None):
 
 
 def source_patch_receipt():
-    return [{"path": PATCH_PATH.as_posix(), "sha256": file_digest(SOURCE_PATCH)}]
+    return [{"path": path.as_posix(), "sha256": file_digest(ROOT / path)} for path in PATCHES]
 
 
 def apply_source_patch(source):
-    subprocess.run(["git", "apply", "--index", SOURCE_PATCH], cwd=source, check=True)
+    subprocess.run(["git", "apply", "--index", *(ROOT / path for path in PATCHES)], cwd=source, check=True)
     verify_source_patch(source)
 
 
 def verify_source_patch(source):
     # Check both the index and worktree, including on a cached packaging retry.
-    subprocess.run(["git", "apply", "--reverse", "--check", "--index", SOURCE_PATCH],
+    patches = [ROOT / path for path in PATCHES]
+    subprocess.run(["git", "apply", "--reverse", "--check", "--index", *patches],
                    cwd=source, check=True)
-    if (output("git", "diff", "HEAD", "--numstat", cwd=source) !=
-            output("git", "apply", "--numstat", SOURCE_PATCH, cwd=source)):
-        raise ValueError("The V8 checkout contains changes beyond the recorded Magma patch")
+    if (output("git", "diff", "HEAD", "--numstat", cwd=source).splitlines() !=
+            output("git", "apply", "--numstat", *patches, cwd=source).splitlines()):
+        raise ValueError("The V8 checkout contains changes beyond the recorded Magma patches")
 
 
 def archive_members(archive):

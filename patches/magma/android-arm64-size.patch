@@ -1,0 +1,17 @@
+diff --git a/gni/v8.gni b/gni/v8.gni
+--- a/gni/v8.gni
++++ b/gni/v8.gni
+@@ -22,2 +22,5 @@
+ declare_args() {
++  # Use Chromium's size optimization for Magma's Android ARM64 V8 targets.
++  v8_magma_android_arm64_size = false
++
+   # Includes files needed for correctness fuzzing.
+@@ -421,4 +424,7 @@
+ } else if (is_debug && !v8_optimized_debug) {
+   v8_add_configs += [ "//build/config/compiler:no_optimize" ]
++} else if (is_android && current_cpu == "arm64" &&
++           v8_magma_android_arm64_size) {
++  v8_add_configs += [ "//build/config/compiler:optimize" ]
+ } else if (((is_posix && !is_android) || is_win) && !using_sanitizer) {
+   # TODO(crbug.com/621335) Rework this so that we don't have the confusion

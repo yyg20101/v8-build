@@ -14,6 +14,7 @@ from check_android_elf import MAGMA_EXPORT, check_magma_elf
 from magma_archive import write_tar_gz
 from magma_config import (
     ANDROID_API, ARM64_OPT_MODES, DEPOT_REPOSITORY, NDK_VERSION, ROOT, TARGETS, V8_REPOSITORY, validate_gn,
+    validate_arm64_optimization,
 )
 from magma_provenance import file_digest, output, source_patch_receipt, trace_archive, verify_source_patch, write_json
 from v8_version import Version
@@ -113,7 +114,10 @@ def package_target(work, target, version, pointer_compression, arm64_opt_mode="s
     name = f"v8-{version.version}-magma-{target}-pc-{'on' if enabled else 'off'}"
     if arm64_opt_mode == "size":
         name += "-size"
-    variant = {"arm64OptMode": arm64_opt_mode} if target == "android-arm64" else {}
+    variant = {}
+    if target == "android-arm64":
+        opt_flag = validate_arm64_optimization((build / "args.core-cflags.txt").read_text(), arm64_opt_mode)
+        variant = {"arm64OptMode": arm64_opt_mode, "v8OptimizationFlag": opt_flag}
     with TemporaryDirectory(prefix="package-magma-", dir=work) as temporary:
         scratch = Path(temporary)
         package = scratch / name
@@ -162,6 +166,8 @@ def package_target(work, target, version, pointer_compression, arm64_opt_mode="s
         sections = link["sectionBytes"]
         with Path(summary).open("a", encoding="utf-8") as stream:
             print(f"### {name}\n", file=stream)
+            if target == "android-arm64":
+                print(f"V8 core optimization {link['v8OptimizationFlag']}\n", file=stream)
             print("| Stripped .so (bytes) | .text | .rodata | .eh_frame | .ARM.exidx |", file=stream)
             print("| ---: | ---: | ---: | ---: | ---: |", file=stream)
             print(f"| {link['strippedSharedObjectBytes']} | {sections['.text']} | {sections['.rodata']} | "

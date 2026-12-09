@@ -182,8 +182,9 @@ def assemble(packages, destination, pc, requested=None, arm64_opt_mode="speed"):
         metadata[target] = {name: info[name] for name in (
             "clang", "gn", "ninja", "pointerCompression", "effectiveArgs", "compatibilityNotes",
         )}
-        if "arm64OptMode" in info and target == "android-arm64":
-            metadata[target]["arm64OptMode"] = info["arm64OptMode"]
+        if target == "android-arm64":
+            metadata[target].update({name: info[name] for name in ("arm64OptMode", "v8OptimizationFlag")
+                                     if name in info})
 
     if not receipt or (requested is not None and set(components) != set(requested)) or (
         arm64_opt_mode == "size" and "android-arm64" not in components

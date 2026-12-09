@@ -141,6 +141,10 @@ if [[ "$profile" == magma ]]; then
   v8_gn args "$out" --list > "$out/args.full.txt"
   python3 "$root/scripts/magma_config.py" check "$target" "$pointer_compression" "$out/args.full.txt" \
     --arm64-opt-mode "$arm64_opt_mode"
+  if [[ "$target" == android-arm64 ]]; then
+    v8_gn desc "$out" //:v8_base_without_compiler cflags > "$out/args.core-cflags.txt"
+    python3 "$root/scripts/magma_config.py" check-optimization "$out/args.core-cflags.txt" "$arm64_opt_mode"
+  fi
 fi
 
 # Generate the public ABI header separately. V8's gc-info.cc checks

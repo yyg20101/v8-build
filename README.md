@@ -131,14 +131,14 @@ V8 单体静态库要求关闭组件构建模式并内嵌启动快照。沙箱�
 | 参数值 | Android ARM64 编译配置 | 交付 |
 | --- | --- | --- |
 | `speed`（默认） | `is_high_end_android=true`、`optimize_for_size=false` | 标准包，完整 PC-on/off 对进入发布验收 |
-| `size` | `is_high_end_android=false`、`optimize_for_size=true` | 带 `-size` 后缀的 Actions 工件 |
+| `size` | `is_high_end_android=false`、`optimize_for_size=true`，V8 核心使用 Chromium 的体积优化配置 | 带 `-size` 后缀的 Actions 工件 |
 | `both` | 各编译一次，复用本次 ARMv7 和 macOS 构建 | 两档分包，标准包进入发布验收，在 Assemble 摘要中按 PC 配置比较 |
 
 Android 的消费链接使用 NDK `30.0.16248370` 和 API 24。CI 检查 `arm64-v8a` 的 16 KiB LOAD 与 RELRO 边界，以及 `armeabi-v7a` 的 4 KiB 边界。探针保留 `.eh_frame` 或 `.ARM.exidx`，动态导出限于 `magma_v8_smoke`。`consumer-link.json` 和 Actions 摘要记录剥离后的共享库及各段字节数。macOS Apple Silicon 原生执行同一探针，验证 Fast API、Wasm 流式编译及缓存恢复、mmap ArrayBuffer、堆限制回调、JS 代码缓存及跨线程中断。消费端编译时定义 `V8_GN_HEADER`，将 `android/<abi>/include` 放在 `android/include` 之前。macOS 使用对应的 `macos/arm64/include` 与 `macos/include`。
 
 Magma profile 禁用 V8 沙箱、ThinLTO、Chromium 私有 libc++、ICU、Temporal 与 Rust，保留 unwind tables、JIT 和 Wasm。GN 的 `use_custom_libcxx` 已弃用，仍显式指定为 `false`。ARM64 PC-on 启用短内建调用和 external code space。上游的 ARM64 builtins PGO profile 要求启用沙箱。ARM32 使用锁定源码中可用的 x86 profile，缺少该文件时关闭 builtins PGO。各目标的 `args.gn`、`args.full.txt` 和 `BUILD_INFO.json` 记录实际配置。构建保留固定的 gclient 依赖与 hooks，默认编译 `v8_monolith`，可通过 `V8_BUILD_D8=1` 额外编译 `d8`。
 
-关闭 continuation-preserved embedder data 后，Turbolev 的节点访问器仍需两个编译占位。Magma 在锁定源码上应用兼容补丁，并在 `BUILD_INFO.json` 记录补丁路径和 SHA-256。打包时核对补丁及源码提交。 [V8 兼容补丁](patches/magma/turbolev-no-cped.patch)
+关闭 continuation-preserved embedder data 后，Turbolev 的节点访问器仍需两个编译占位。Android ARM64 `size` 通过 GN 补丁选择 Chromium 的体积优化配置，并由构建检查 V8 核心实际使用的优化参数。`BUILD_INFO.json` 记录补丁路径、SHA-256 和实际优化档位。 [Turbolev 兼容补丁](patches/magma/turbolev-no-cped.patch) · [ARM64 体积优化补丁](patches/magma/android-arm64-size.patch)
 
 Android 的 official 构建关闭 Chromium 的资源允许列表生成，保留剥离调试信息的设置。Magma 快照生成也关闭 ICU 数据文件依赖。指针压缩开启时，V8 保留内部 PartitionAlloc，关闭替换宿主全局分配器的 shim 以适配系统 libc++。组包根据 PartitionAlloc 的拆分提交验证原始 Chromium 修订中的源码与许可证。许可清单标出实际编译的源码，并记录传递头文件和生成输入。编译器内建头文件的许可证按实际 Clang 修订取回。
 

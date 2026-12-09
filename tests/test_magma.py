@@ -19,7 +19,8 @@ from check_magma_v8_updates import LABEL, MARKER, TITLE, update_kind, upsert_iss
 from magma_archive import write_tar_gz
 from magma_config import (
     ANDROID_API, DEPOT_REPOSITORY, NDK_VERSION, ROOT, TARGETS, V8_REPOSITORY,
-    TRIMMED_GN_ARGS, gn_arguments, load_magma_lock, main as magma_config_main, matrix, validate_gn,
+    TRIMMED_GN_ARGS, gn_arguments, load_magma_lock, main as magma_config_main, matrix, validate_arm64_optimization,
+    validate_gn,
 )
 from magma_provenance import apply_source_patch, copy_licenses, file_digest, source_patch_receipt, verify_source_patch, write_json
 from publish_magma import bundle_pair, publish, release_notes
@@ -167,6 +168,14 @@ class MagmaProfileTest(unittest.TestCase):
                     self.assertEqual(values["lock"], version.lock())
                     resolve.assert_not_called()
 
+    def test_arm64_optimization_uses_clangs_last_optimization_flag(self):
+        self.assertEqual(validate_arm64_optimization("  -fPIC\n  -O2\n", "speed"), "-O2")
+        self.assertEqual(validate_arm64_optimization("  -O2\n  -Os\n", "size"), "-Os")
+        with self.assertRaisesRegex(ValueError, "size.*-O2"):
+            validate_arm64_optimization("  -Os\n  -O2\n", "size")
+        with self.assertRaisesRegex(ValueError, "speed.*-Os"):
+            validate_arm64_optimization("  -Os\n", "speed")
+
     def test_magma_lock_parses_and_profile_defaults_use_separate_pins(self):
         magma = load_magma_lock()
         expected = Version.from_lock((ROOT / "versions/magma.lock").read_text().strip())
@@ -201,6 +210,15 @@ class MagmaProfileTest(unittest.TestCase):
                 "    return maglev::ProcessResult::kContinue;\n"
                 "  }\n"
                 "#endif  // V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA\n"
+            )
+            gni = repo / "gni/v8.gni"
+            gni.parent.mkdir()
+            gni.write_text(
+                "declare_args() {\n  # Includes files needed for correctness fuzzing.\n}\n\n"
+                "} else if (is_debug && !v8_optimized_debug) {\n"
+                '  v8_add_configs += [ "//build/config/compiler:no_optimize" ]\n'
+                "} else if (((is_posix && !is_android) || is_win) && !using_sanitizer) {\n"
+                "  # TODO(crbug.com/621335) Rework this so that we don't have the confusion\n"
             )
             initial = ["git", "-c", "user.name=Magma Test", "-c", "user.email=magma@example.invalid"]
             subprocess.run([*initial, "init", "-q"], cwd=repo, check=True)
@@ -257,7 +275,8 @@ class MagmaBundleTest(unittest.TestCase):
             }},
         })
         android = target.startswith("android-")
-        variant = {"arm64OptMode": mode} if target == "android-arm64" and not historical else {}
+        variant = ({"arm64OptMode": mode, "v8OptimizationFlag": "-Os" if mode == "size" else "-O2"}
+                   if target == "android-arm64" and not historical else {})
         elf = {}
         if android:
             machine = "AArch64" if target == "android-arm64" else "ARM"
@@ -339,6 +358,7 @@ class MagmaBundleTest(unittest.TestCase):
             self.assertTrue((output / "android/arm64-v8a/include/v8-gn.h").is_file())
             info = json.loads((output / "BUILD_INFO.json").read_text())
             self.assertEqual(info["targets"]["android-arm64"]["arm64OptMode"], "size")
+            self.assertEqual(info["targets"]["android-arm64"]["v8OptimizationFlag"], "-Os")
 
     def test_bundle_sha_is_independent_of_target_package_order(self):
         with TemporaryDirectory() as directory:
