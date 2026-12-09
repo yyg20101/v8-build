@@ -114,7 +114,7 @@ def extract_package(archive, directory, *, checksum_file=None):
 def assemble(packages, destination, pc, requested=None, arm64_opt_mode="speed"):
     destination.mkdir()
     metadata, components, platforms, revisions, metrics = {}, {}, {}, [], {}
-    receipt = None
+    receipt, patches = None, None
     for package in packages:
         info = load_json(package / "BUILD_INFO.json")
         target = info["target"]
@@ -126,6 +126,10 @@ def assemble(packages, destination, pc, requested=None, arm64_opt_mode="speed"):
         locked = source_receipt(info)
         if receipt is not None and receipt != locked:
             raise ValueError("All Magma targets must use one V8 source and DEPS lock")
+        current_patches = info.get("sourcePatches", [])
+        if patches is not None and patches != current_patches:
+            raise ValueError("All Magma targets must use the same V8 source patches")
+        patches = current_patches
         receipt = locked
         link = load_json(package / "consumer-link.json")
         library = package / "lib/libv8_monolith.a"
@@ -200,6 +204,7 @@ def assemble(packages, destination, pc, requested=None, arm64_opt_mode="speed"):
         "abis": [TARGETS[target] for target in TARGETS if target in components],
         "targets": metadata, "licenseFiles": hashes(destination, files_under(orig_notice)),
         **{tool: {target: entry[tool] for target, entry in metadata.items()} for tool in ("clang", "gn", "ninja")},
+        **({"sourcePatches": patches} if patches else {}),
     })
     for platform_name in platforms:
         shared = destination / platform_name / "include"

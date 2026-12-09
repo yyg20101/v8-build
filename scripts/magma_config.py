@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 
+from magma_provenance import apply_source_patch
 from v8_version import Version, resolve
 
 
@@ -162,11 +163,15 @@ def main():
     check.add_argument("pointer_compression", choices=("0", "1"))
     check.add_argument("args", type=Path)
     check.add_argument("--arm64-opt-mode", choices=ARM64_OPT_MODES, default="speed")
+    patch = command.add_parser("patch")
+    patch.add_argument("source", type=Path)
     options = parser.parse_args()
     if options.command == "args":
         print(gn_arguments(options.target, options.pointer_compression, options.source, options.arm64_opt_mode), end="")
     elif options.command == "check":
         validate_gn(options.args.read_text(), options.target, options.pointer_compression, options.arm64_opt_mode)
+    elif options.command == "patch":
+        apply_source_patch(options.source)
     else:
         builds, flavors = matrix(options.targets, options.pointer_compression, options.arm64_opt_mode)
         targets = dict.fromkeys(build["target"] for build in builds)

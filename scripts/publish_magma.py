@@ -10,7 +10,7 @@ from time import sleep
 from assemble_magma_bundle import DIRECTORIES, extract_package, load_json, source_receipt, verify_bundle
 from check_android_elf import check_magma_elf
 from magma_config import ANDROID_API, NDK_VERSION, TARGETS, validate_gn
-from magma_provenance import file_digest
+from magma_provenance import file_digest, source_patch_receipt
 from v8_release import asset_digests, find_release, gh_release
 from v8_version import VERSION, github
 
@@ -29,6 +29,8 @@ def inspect_bundle(root, version, pc, *, published=False):
     historical = published and "arm64OptMode" not in arm64
     if not historical and arm64.get("arm64OptMode") != "speed":
         raise ValueError("The Magma release requires the standard Android ARM64 speed bundle")
+    if not published and info.get("sourcePatches") != source_patch_receipt():
+        raise ValueError("The Magma bundle does not record the expected V8 source patch")
     for target, relative in DIRECTORIES.items():
         target_pc = enabled and target != "android-arm"
         directory = root / relative

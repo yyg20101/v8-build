@@ -15,6 +15,8 @@ from v8_version import fetch
 
 LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT")
 TRANSLATION_UNITS = {".c", ".cc", ".cpp", ".m", ".mm", ".s", ".S", ".asm"}
+PATCH_PATH = Path("patches/magma/turbolev-no-cped.patch")
+SOURCE_PATCH = Path(__file__).resolve().parents[1] / PATCH_PATH
 
 
 def file_digest(path):
@@ -28,6 +30,24 @@ def write_json(path, data):
 
 def output(*command, cwd=None):
     return subprocess.check_output(command, cwd=cwd, text=True).strip()
+
+
+def source_patch_receipt():
+    return [{"path": PATCH_PATH.as_posix(), "sha256": file_digest(SOURCE_PATCH)}]
+
+
+def apply_source_patch(source):
+    subprocess.run(["git", "apply", "--index", SOURCE_PATCH], cwd=source, check=True)
+    verify_source_patch(source)
+
+
+def verify_source_patch(source):
+    # Check both the index and worktree, including on a cached packaging retry.
+    subprocess.run(["git", "apply", "--reverse", "--check", "--index", SOURCE_PATCH],
+                   cwd=source, check=True)
+    if (output("git", "diff", "HEAD", "--numstat", cwd=source) !=
+            output("git", "apply", "--numstat", SOURCE_PATCH, cwd=source)):
+        raise ValueError("The V8 checkout contains changes beyond the recorded Magma patch")
 
 
 def archive_members(archive):

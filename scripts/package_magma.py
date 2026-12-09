@@ -15,7 +15,7 @@ from magma_archive import write_tar_gz
 from magma_config import (
     ANDROID_API, ARM64_OPT_MODES, DEPOT_REPOSITORY, NDK_VERSION, ROOT, TARGETS, V8_REPOSITORY, validate_gn,
 )
-from magma_provenance import file_digest, output, trace_archive, write_json
+from magma_provenance import file_digest, output, source_patch_receipt, trace_archive, verify_source_patch, write_json
 from v8_version import Version
 
 
@@ -108,6 +108,7 @@ def package_target(work, target, version, pointer_compression, arm64_opt_mode="s
         output("git", "rev-parse", "HEAD", cwd=work / "depot_tools") != version.depot_tools
     ):
         raise ValueError("The V8 checkout or depot_tools does not match the source lock")
+    verify_source_patch(source)
     enabled = pointer_compression == "1" and target != "android-arm"
     name = f"v8-{version.version}-magma-{target}-pc-{'on' if enabled else 'off'}"
     if arm64_opt_mode == "size":
@@ -144,6 +145,7 @@ def package_target(work, target, version, pointer_compression, arm64_opt_mode="s
             "sourceTag": version.version, "sourceRevision": version.revision, "sourceRepository": V8_REPOSITORY,
             "sourceFetchRepository": V8_REPOSITORY, "depotToolsRepository": DEPOT_REPOSITORY,
             "depotToolsRevision": version.depot_tools, "depsSha256": file_digest(source / "DEPS"),
+            "sourcePatches": source_patch_receipt(),
             "clang": output(llvm / "clang++", "--version"), "gn": output(gn, "--version"),
             "ninja": output(ninja, "--version"), "effectiveArgs": effective,
             "compatibilityNotes": notes, **variant,

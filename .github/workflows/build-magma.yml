@@ -123,7 +123,8 @@ jobs:
           key: >-
             ${{ format('magma-build-{0}-{1}-{2}-{3}-{4}-{5}-{6}', runner.arch, matrix.target,
                 matrix.pc, matrix.arm64_opt_mode, steps.xcode.outputs.build, steps.pin.outputs.hash,
-                hashFiles('args/magma/*.gn', 'scripts/magma_config.py', 'scripts/build-config.sh', 'scripts/build-v8.sh')) }}
+                hashFiles('args/magma/*.gn', 'patches/magma/*.patch', 'scripts/magma_config.py',
+                          'scripts/build-config.sh', 'scripts/build-v8.sh')) }}
       - name: Restore C++ compiler cache
         id: compiler-cache
         if: steps.compiled.outputs.cache-hit != 'true'

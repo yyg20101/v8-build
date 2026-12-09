@@ -1,0 +1,19 @@
+diff --git a/src/compiler/turboshaft/turbolev-graph-builder.cc b/src/compiler/turboshaft/turbolev-graph-builder.cc
+--- a/src/compiler/turboshaft/turbolev-graph-builder.cc
++++ b/src/compiler/turboshaft/turbolev-graph-builder.cc
+@@ -5902,4 +5902,15 @@
+     __ SetContinuationPreservedEmbedderData(data);
+     return maglev::ProcessResult::kContinue;
+   }
++#else
++  // The Maglev node visitor is instantiated for both opcodes even when
++  // their reducers are disabled. Such nodes cannot be emitted in this build.
++  maglev::ProcessResult Process(maglev::GetContinuationPreservedEmbedderData*,
++                                const maglev::ProcessingState&) {
++    UNREACHABLE();
++  }
++  maglev::ProcessResult Process(maglev::SetContinuationPreservedEmbedderData*,
++                                const maglev::ProcessingState&) {
++    UNREACHABLE();
++  }
+ #endif  // V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA

@@ -21,7 +21,7 @@ from magma_config import (
     ANDROID_API, DEPOT_REPOSITORY, NDK_VERSION, ROOT, TARGETS, V8_REPOSITORY,
     TRIMMED_GN_ARGS, gn_arguments, load_magma_lock, main as magma_config_main, matrix, validate_gn,
 )
-from magma_provenance import copy_licenses, file_digest, write_json
+from magma_provenance import apply_source_patch, copy_licenses, file_digest, source_patch_receipt, verify_source_patch, write_json
 from publish_magma import bundle_pair, publish, release_notes
 from v8_version import Version
 
@@ -190,6 +190,32 @@ class MagmaProfileTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "two full Git revisions"):
                     load_magma_lock(path)
 
+    def test_source_patch_keeps_the_base_revision_and_rejects_additional_edits(self):
+        with TemporaryDirectory() as directory:
+            repo = Path(directory)
+            source = repo / "src/compiler/turboshaft/turbolev-graph-builder.cc"
+            source.parent.mkdir(parents=True)
+            source.write_text(
+                "#ifdef V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA\n"
+                "    __ SetContinuationPreservedEmbedderData(data);\n"
+                "    return maglev::ProcessResult::kContinue;\n"
+                "  }\n"
+                "#endif  // V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA\n"
+            )
+            initial = ["git", "-c", "user.name=Magma Test", "-c", "user.email=magma@example.invalid"]
+            subprocess.run([*initial, "init", "-q"], cwd=repo, check=True)
+            subprocess.run([*initial, "add", "."], cwd=repo, check=True)
+            subprocess.run([*initial, "commit", "-qm", "V8 source fixture"], cwd=repo, check=True)
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo)
+            apply_source_patch(repo)
+            verify_source_patch(repo)
+            self.assertEqual(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo), head)
+            self.assertIn("UNREACHABLE();", source.read_text())
+            with source.open("a") as modified:
+                modified.write("// unrecorded edit\n")
+            with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                verify_source_patch(repo)
+
     def test_system_runtime_needs_no_d8_or_chromium_archives(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -255,6 +281,7 @@ class MagmaBundleTest(unittest.TestCase):
             "clang": "clang version 24", "ninja": "1.12.1", "gn": "2500",
             "compatibilityNotes": [], **variant,
             "effectiveArgs": validate_gn(effective, target, pointer_compression, mode, historical=historical),
+            **({} if historical else {"sourcePatches": source_patch_receipt()}),
         })
         return package
 

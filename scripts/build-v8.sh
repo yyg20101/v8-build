@@ -93,6 +93,7 @@ out="out/$target"
 mkdir -p "$out"
 if [[ "$profile" == magma ]]; then
   # Keep the pinned gclient dependency graph and runhooks for GN generation.
+  python3 "$root/scripts/magma_config.py" patch "$PWD"
   (cd "$scratch" && gclient revinfo --actual) > "$out/dependency-revisions.txt"
   python3 "$root/scripts/magma_config.py" args "$target" "$pointer_compression" "$PWD" \
     --arm64-opt-mode "$arm64_opt_mode" > "$out/args.gn"
