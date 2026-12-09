@@ -90,7 +90,7 @@ if [[ "$(git rev-parse HEAD)" != "$v8_revision" ]]; then
 fi
 
 if [[ "$profile" == magma ]]; then
-  python3 "$root/scripts/magma_config.py" patch "$PWD"
+  python3 "$root/scripts/magma_config.py" patch "$PWD" --target "$target" --arm64-opt-mode "$arm64_opt_mode"
 fi
 if [[ "${1:-}" == --prepare-only ]]; then
   exit 0

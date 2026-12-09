@@ -39,6 +39,13 @@ def load_magma_lock(path=MAGMA_LOCK):
     return Version.from_lock(path.read_text(encoding="utf-8").strip())
 
 
+def validate_release_revision(revision):
+    cleaned = (revision or "").strip()
+    if cleaned and not re.fullmatch(r"[1-9][0-9]*", cleaned):
+        raise ValueError("release_revision must be empty or a positive integer")
+    return cleaned
+
+
 def matrix(targets, pointer_compression, arm64_opt_mode="speed"):
     selected = [part.strip() for part in targets.split(",")]
     if len(set(selected)) != len(selected) or any(target not in TARGETS for target in selected):
@@ -87,8 +94,9 @@ def baseline_gn_arguments(target, pointer_compression, source, arm64_opt_mode="s
     if target == "android-arm64":
         size = arm64_opt_mode == "size"
         text += (f"\nis_high_end_android = {str(not size).lower()}\n"
-                 f"optimize_for_size = {str(size).lower()}\n"
-                 f"v8_magma_android_arm64_size = {str(size).lower()}\n")
+                 f"optimize_for_size = {str(size).lower()}\n")
+        if size:
+            text += "v8_magma_android_arm64_size = true\n"
     if enabled:
         text += (
             "\n# Use PartitionAlloc internally without interposing the embedder's allocator.\n"
@@ -162,11 +170,15 @@ def validate_gn(arguments, target, pointer_compression, arm64_opt_mode="speed", 
         }
         if target == "android-arm64":
             required |= {"is_high_end_android": arm64_opt_mode == "speed",
-                         "optimize_for_size": arm64_opt_mode == "size",
-                         "v8_magma_android_arm64_size": arm64_opt_mode == "size"}
+                         "optimize_for_size": arm64_opt_mode == "size"}
+            if arm64_opt_mode == "size":
+                required["v8_magma_android_arm64_size"] = True
     for name, value in (required | redlines).items():
         if effective.get(name, "").strip() != str(value).lower():
             raise ValueError(f"{target}: expected {name} = {str(value).lower()} in GN arguments")
+    if (not historical and target == "android-arm64" and arm64_opt_mode == "speed"
+            and effective.get("v8_magma_android_arm64_size", "").strip() == "true"):
+        raise ValueError(f"{target}: unexpected v8_magma_android_arm64_size = true in speed build")
     if not historical:
         cfi = effective.get("v8_control_flow_integrity", "").strip()
         arm_cfi = effective.get("arm_control_flow_integrity", "").strip()
@@ -196,6 +208,7 @@ def main():
     plan.add_argument("--targets", default=DEFAULT_TARGETS)
     plan.add_argument("--pointer-compression", choices=("true", "false", "both"), default="both")
     plan.add_argument("--arm64-opt-mode", choices=(*ARM64_OPT_MODES, "both"), default="speed")
+    plan.add_argument("--release-revision", default="")
     args = command.add_parser("args")
     args.add_argument("target", choices=TARGETS)
     args.add_argument("pointer_compression", choices=("0", "1"))
@@ -215,6 +228,8 @@ def main():
     optimization.add_argument("arm64_opt_mode", choices=ARM64_OPT_MODES)
     patch = command.add_parser("patch")
     patch.add_argument("source", type=Path)
+    patch.add_argument("--target", choices=TARGETS)
+    patch.add_argument("--arm64-opt-mode", choices=ARM64_OPT_MODES, default="speed")
     options = parser.parse_args()
     if options.command == "args":
         version = load_magma_lock(options.version_lock) if options.version_lock else None
@@ -232,11 +247,12 @@ def main():
         if options.pgo_receipt and options.target == "android-arm64":
             validate_pgo_gn(listing, json.loads(options.pgo_receipt.read_text(encoding="utf-8")))
     elif options.command == "patch":
-        apply_source_patch(options.source)
+        apply_source_patch(options.source, options.target, options.arm64_opt_mode)
     elif options.command == "check-optimization":
         flag = validate_arm64_optimization(options.cflags.read_text(), options.arm64_opt_mode)
         print(f"Android ARM64 {options.arm64_opt_mode} V8 core optimization: {flag}")
     else:
+        revision = validate_release_revision(options.release_revision)
         builds, flavors = matrix(options.targets, options.pointer_compression, options.arm64_opt_mode)
         targets = dict.fromkeys(build["target"] for build in builds)
         modes = list(dict.fromkeys(build["arm64_opt_mode"] for build in builds
@@ -248,6 +264,7 @@ def main():
                 "matrix": json.dumps({"include": builds}), "flavors": json.dumps(flavors),
                 "targets": ",".join(targets),
                 "arm64_modes": json.dumps(modes),
+                "release_revision": revision,
                 "full_matrix": str(len(flavors) == 2 and targets.keys() == TARGETS.keys()
                                    and "speed" in modes).lower(),
             }.items():

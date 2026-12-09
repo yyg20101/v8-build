@@ -95,8 +95,10 @@ def smoke_test(package, target, scratch, pointer_compression):
     if output("xcrun", "lipo", "-archs", binary) != "arm64":
         raise ValueError("The macOS smoke test is not a native arm64 executable")
     subprocess.run([binary], check=True, timeout=60)
+    subprocess.run([binary, "--production-tiers"], check=True, timeout=60)
     return {
-        "status": "passed", "mode": "macos-native-js-wasm", "consumerClang": output(compiler, "--version"),
+        "status": "passed", "mode": "macos-native-js-wasm", "productionTiers": "passed",
+        "consumerClang": output(compiler, "--version"),
         "appleSdk": output("xcrun", "--sdk", "macosx", "--show-sdk-version"),
     }
 
@@ -111,7 +113,7 @@ def package_target(work, target, version, pointer_compression, arm64_opt_mode="s
         output("git", "rev-parse", "HEAD", cwd=work / "depot_tools") != version.depot_tools
     ):
         raise ValueError("The V8 checkout or depot_tools does not match the source lock")
-    verify_source_patch(source)
+    verify_source_patch(source, target, arm64_opt_mode)
     enabled = pointer_compression == "1" and target != "android-arm"
     name = f"v8-{version.version}-magma-{target}-pc-{'on' if enabled else 'off'}"
     if arm64_opt_mode == "size":
@@ -164,7 +166,7 @@ def package_target(work, target, version, pointer_compression, arm64_opt_mode="s
             "sourceTag": version.version, "sourceRevision": version.revision, "sourceRepository": V8_REPOSITORY,
             "sourceFetchRepository": V8_REPOSITORY, "depotToolsRepository": DEPOT_REPOSITORY,
             "depotToolsRevision": version.depot_tools, "depsSha256": file_digest(source / "DEPS"),
-            "sourcePatches": source_patch_receipt(),
+            "sourcePatches": source_patch_receipt(target, arm64_opt_mode, source=source),
             "clang": output(llvm / "clang++", "--version"), "gn": output(gn, "--version"),
             "ninja": output(ninja, "--version"), "effectiveArgs": effective,
             "compatibilityNotes": notes, **variant,

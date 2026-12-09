@@ -23,9 +23,13 @@ from magma_config import (
     ANDROID_API, DEPOT_REPOSITORY, NDK_VERSION, ROOT, TARGETS, V8_REPOSITORY,
     TRIMMED_GN_ARGS, baseline_gn_arguments, build_configuration, gn_arguments, load_magma_lock,
     main as magma_config_main, matrix, validate_arm64_optimization, validate_gn, validate_pgo_gn,
+    validate_release_revision,
 )
-from magma_provenance import apply_source_patch, copy_licenses, file_digest, source_patch_receipt, verify_source_patch, write_json
-from publish_magma import bundle_pair, publish, release_notes
+from magma_provenance import (
+    ANDROID_ARM64_SIZE_PATCH, TURBOLEV_PATCH, apply_source_patch, copy_licenses, file_digest,
+    source_patch_receipt, verify_source_patch, write_json,
+)
+from publish_magma import bundle_pair, publish, release_notes, release_tag
 from v8_version import Version
 
 
@@ -139,9 +143,17 @@ class MagmaProfileTest(unittest.TestCase):
                     target = "android-arm64"
                     with self.subTest(mode=mode, pc=pc):
                         args = gn_arguments(target, pc, src, mode)
+                        if mode == "speed":
+                            self.assertNotIn("v8_magma_android_arm64_size", args)
+                        else:
+                            self.assertIn("v8_magma_android_arm64_size = true", args)
                         flags = validate_gn(gn_listing(args, target), target, pc, mode)
                         self.assertIs(flags["is_high_end_android"], mode == "speed")
                         self.assertIs(flags["optimize_for_size"], mode == "size")
+                        if mode == "speed":
+                            with self.assertRaisesRegex(ValueError, "v8_magma_android_arm64_size"):
+                                validate_gn(gn_listing(args + "v8_magma_android_arm64_size = true\n", target),
+                                            target, pc, "speed")
                         with self.assertRaisesRegex(ValueError, "is_high_end_android"):
                             validate_gn(gn_listing(args, target), target, pc, "size" if mode == "speed" else "speed")
 
@@ -157,6 +169,7 @@ class MagmaProfileTest(unittest.TestCase):
                 (["--pointer-compression", "false"], "false"),
                 (["--arm64-opt-mode", "size"], "false"),
                 (["--arm64-opt-mode", "both"], "true"),
+                (["--release-revision", "2"], "true"),
             ):
                 with self.subTest(options=options):
                     output.write_text("")
@@ -168,7 +181,12 @@ class MagmaProfileTest(unittest.TestCase):
                     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
                     self.assertEqual(values["full_matrix"], expected)
                     self.assertEqual(values["lock"], version.lock())
+                    if "--release-revision" in options:
+                        self.assertEqual(values["release_revision"], "2")
                     resolve.assert_not_called()
+            for invalid in ("0", "v2", "2.1", "-1"):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "release_revision"):
+                    validate_release_revision(invalid)
 
     def test_arm64_optimization_uses_clangs_last_optimization_flag(self):
         self.assertEqual(validate_arm64_optimization("  -fPIC\n  -O2\n", "speed"), "-O2")
@@ -227,14 +245,56 @@ class MagmaProfileTest(unittest.TestCase):
             subprocess.run([*initial, "add", "."], cwd=repo, check=True)
             subprocess.run([*initial, "commit", "-qm", "V8 source fixture"], cwd=repo, check=True)
             head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo)
-            apply_source_patch(repo)
-            verify_source_patch(repo)
+            apply_source_patch(repo, "android-arm64", "speed")
+            verify_source_patch(repo, "android-arm64", "speed")
             self.assertEqual(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo), head)
             self.assertIn("UNREACHABLE();", source.read_text())
+            self.assertNotIn("v8_magma_android_arm64_size", gni.read_text())
+            self.assertEqual([entry["path"] for entry in source_patch_receipt("android-arm64", "speed", source=repo)],
+                             [TURBOLEV_PATCH.as_posix()])
+
+            subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=repo, check=True, stdout=subprocess.DEVNULL)
+            apply_source_patch(repo, "android-arm64", "size")
+            verify_source_patch(repo, "android-arm64", "size")
+            self.assertIn("v8_magma_android_arm64_size", gni.read_text())
+            self.assertEqual([entry["path"] for entry in source_patch_receipt("android-arm64", "size", source=repo)],
+                             [ANDROID_ARM64_SIZE_PATCH.as_posix(), TURBOLEV_PATCH.as_posix()])
+
             with source.open("a") as modified:
                 modified.write("// unrecorded edit\n")
             with self.assertRaises((ValueError, subprocess.CalledProcessError)):
-                verify_source_patch(repo)
+                verify_source_patch(repo, "android-arm64", "size")
+
+    def test_upstream_fixed_turbolev_patch_is_skipped_and_recorded(self):
+        with TemporaryDirectory() as directory:
+            repo = Path(directory)
+            source = repo / "src/compiler/turboshaft/turbolev-graph-builder.cc"
+            source.parent.mkdir(parents=True)
+            source.write_text(
+                "#ifdef V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA\n"
+                "    __ SetContinuationPreservedEmbedderData(data);\n"
+                "    return maglev::ProcessResult::kContinue;\n"
+                "  }\n"
+                "#else\n"
+                "  maglev::ProcessResult Process(maglev::GetContinuationPreservedEmbedderData*,\n"
+                "                                const maglev::ProcessingState&) { UNREACHABLE(); }\n"
+                "  maglev::ProcessResult Process(maglev::SetContinuationPreservedEmbedderData*,\n"
+                "                                const maglev::ProcessingState&) { UNREACHABLE(); }\n"
+                "#endif  // V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA\n"
+            )
+            initial = ["git", "-c", "user.name=Magma Test", "-c", "user.email=magma@example.invalid"]
+            subprocess.run([*initial, "init", "-q"], cwd=repo, check=True)
+            subprocess.run([*initial, "add", "."], cwd=repo, check=True)
+            subprocess.run([*initial, "commit", "-qm", "Upstream fixed fixture"], cwd=repo, check=True)
+            apply_source_patch(repo, "android-arm64", "speed")
+            verify_source_patch(repo, "android-arm64", "speed")
+            receipt = source_patch_receipt("android-arm64", "speed", source=repo)
+            self.assertEqual(len(receipt), 1)
+            self.assertEqual(receipt[0]["status"], "fixed-upstream")
+            with source.open("a") as modified:
+                modified.write("// unrecorded edit\n")
+            with self.assertRaises(ValueError):
+                verify_source_patch(repo, "android-arm64", "speed")
 
     def test_system_runtime_needs_no_d8_or_chromium_archives(self):
         with TemporaryDirectory() as directory:
@@ -351,7 +411,8 @@ class MagmaBuiltinsPgoTest(unittest.TestCase):
 
 
 class MagmaBundleTest(unittest.TestCase):
-    def package(self, root, target, pc, *, mode="speed", historical=False, mac_bytes=None):
+    def package(self, root, target, pc, *, mode="speed", historical=False, mac_bytes=None, pgo=None,
+                production_tiers="passed"):
         package = root / target
         for directory in ("lib", "include", "licenses/third_party/example"):
             (package / directory).mkdir(parents=True)
@@ -379,20 +440,23 @@ class MagmaBundleTest(unittest.TestCase):
         android = target.startswith("android-")
         variant = ({"arm64OptMode": mode, "v8OptimizationFlag": "-Os" if mode == "size" else "-O2"}
                    if target == "android-arm64" and not historical else {})
+        if target == "android-arm64" and pgo is not None:
+            variant["builtinsPgo"] = pgo
         elf = {}
         if android:
             machine = "AArch64" if target == "android-arm64" else "ARM"
             report = elf_report(machine)
             (package / "consumer-link-elf.txt").write_text(report)
             if not historical:
-                elf = check_magma_elf(report, machine)
+                elf = check_magma_elf(report, machine) | {"strippedSharedObjectBytes": 30_000_000}
+        mac_smoke = {"productionTiers": production_tiers} if not android and not historical and production_tiers else {}
         write_json(package / "consumer-link.json", {
             "status": "passed", "pointerCompression": pc, "archiveBytes": library.stat().st_size,
             "linkedThirdPartyCount": 1,
             "mode": "android-shared-link" if android else "macos-native-js-wasm",
             "ndkVersion": NDK_VERSION, "androidApi": ANDROID_API,
             "pageSize": 16384 if target == "android-arm64" else 4096,
-            **variant, **elf,
+            **variant, **elf, **mac_smoke,
         })
         write_json(package / "BUILD_INFO.json", {
             "profile": "magma", "target": target, "abis": [TARGETS[target]], "pointerCompression": pc,
@@ -402,7 +466,7 @@ class MagmaBundleTest(unittest.TestCase):
             "clang": "clang version 24", "ninja": "1.12.1", "gn": "2500",
             "compatibilityNotes": [], **variant,
             "effectiveArgs": validate_gn(effective, target, pointer_compression, mode, historical=historical),
-            **({} if historical else {"sourcePatches": source_patch_receipt()}),
+            **({} if historical else {"sourcePatches": source_patch_receipt(target, mode)}),
         })
         return package
 
@@ -427,7 +491,9 @@ class MagmaBundleTest(unittest.TestCase):
             self.assertEqual(lock["components"]["android-arm"]["files"][two], file_digest(destination / two))
             self.assertFalse((destination / "android/include/v8-gn.h").exists())
             self.assertEqual(header_tree(destination / "android/include")["count"], 1)
-            self.assertTrue((destination / NOTICE / "SOURCE.txt").is_file())
+            source_notice = (destination / NOTICE / "SOURCE.txt").read_text()
+            self.assertIn(TURBOLEV_PATCH.as_posix(), source_notice)
+            self.assertNotIn(ANDROID_ARM64_SIZE_PATCH.as_posix(), source_notice)
             notices = data["licenseFiles"]
             self.assertIn((NOTICE / "third_party/example/LICENSE").as_posix(), notices)
             self.assertTrue((destination / "macos/arm64/include/v8-gn.h").is_file())
@@ -452,15 +518,23 @@ class MagmaBundleTest(unittest.TestCase):
     def test_size_bundle_uses_same_consumer_directory_and_records_mode(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            package = self.package(root, "android-arm64", True, mode="size")
-            with self.assertRaisesRegex(ValueError, "optimization mode"):
-                assemble([package], root / "incorrect", "on")
+            a64 = self.package(root, "android-arm64", True, mode="size")
+            a32 = self.package(root, "android-arm", False, mode="speed")
+            mac = self.package(root, "macos-arm64", True, mode="speed")
+            with self.assertRaisesRegex(ValueError, "size patch|optimization mode"):
+                assemble([a64], root / "incorrect", "on")
             output = root / "size"
-            assemble([package], output, "on", arm64_opt_mode="size")
+            assemble([a64, a32, mac], output, "on", TARGETS, arm64_opt_mode="size")
             self.assertTrue((output / "android/arm64-v8a/include/v8-gn.h").is_file())
             info = json.loads((output / "BUILD_INFO.json").read_text())
             self.assertEqual(info["targets"]["android-arm64"]["arm64OptMode"], "size")
             self.assertEqual(info["targets"]["android-arm64"]["v8OptimizationFlag"], "-Os")
+            self.assertEqual([entry["path"] for entry in info["sourcePatches"]],
+                             [ANDROID_ARM64_SIZE_PATCH.as_posix(), TURBOLEV_PATCH.as_posix()])
+            self.assertEqual([entry["path"] for entry in info["targets"]["macos-arm64"]["sourcePatches"]],
+                             [TURBOLEV_PATCH.as_posix()])
+            source_notice = (output / NOTICE / "SOURCE.txt").read_text()
+            self.assertIn(ANDROID_ARM64_SIZE_PATCH.as_posix(), source_notice)
 
     def test_pgo_control_bundle_keeps_its_receipt_and_cannot_enter_standard_assembly(self):
         with TemporaryDirectory() as directory:
@@ -489,13 +563,15 @@ class MagmaBundleTest(unittest.TestCase):
                 archives.append(file_digest(archive))
             self.assertEqual(*archives)
 
-    def release_bundles(self, root, pcs=("on", "off"), *, historical=False, mac_bytes=None):
+    def release_bundles(self, root, pcs=("on", "off"), *, historical=False, mac_bytes=None, pgo=None,
+                        production_tiers="passed"):
         bundles = root / "bundles"
         for pc in pcs:
             inputs = root / ("inputs-" + pc)
             packages = [
                 self.package(inputs, target, pc == "on" and target != "android-arm",
-                             historical=historical, mac_bytes=mac_bytes)
+                             historical=historical, mac_bytes=mac_bytes, pgo=pgo,
+                             production_tiers=production_tiers)
                 for target in TARGETS
             ]
             stage = root / ("bundle-" + pc)
@@ -508,10 +584,10 @@ class MagmaBundleTest(unittest.TestCase):
             (output / f"{name}.sha256").write_text(f"{file_digest(archive)}  {archive.name}\n")
         return bundles
 
-    def release(self, digests, *, draft):
+    def release(self, digests, *, draft, body=None, tag=TAG):
         return {
-            "draft": draft, "prerelease": False, "body": release_notes(VERSION),
-            "html_url": f"https://github.com/{REPOSITORY}/releases/tag/{TAG}",
+            "draft": draft, "prerelease": False, "body": body if body is not None else release_notes(VERSION),
+            "html_url": f"https://github.com/{REPOSITORY}/releases/tag/{tag}",
             "assets": [{"name": name, "digest": "sha256:" + digest, "size": 1, "state": "uploaded"}
                        for name, digest in digests.items()],
         }
@@ -524,12 +600,22 @@ class MagmaBundleTest(unittest.TestCase):
                     publish(REPOSITORY, VERSION, bundles, "d" * 40)
                 lookup.assert_not_called()
 
+    def test_publish_requires_macos_production_tiers_smoke_check(self):
+        with TemporaryDirectory() as directory:
+            bundles = self.release_bundles(Path(directory), production_tiers=None)
+            with self.assertRaisesRegex(ValueError, "production-tiers"):
+                bundle_pair(bundles, VERSION)
+
     def test_publish_uses_a_draft_until_github_reports_both_pairs_of_digests(self):
         with TemporaryDirectory() as directory:
-            bundles = self.release_bundles(Path(directory))
-            _, digests, _ = bundle_pair(bundles, VERSION)
-            draft = self.release(digests, draft=True)
-            published = self.release(digests, draft=False)
+            pgo = {"requested": "auto", "status": "enabled", "enabled": True,
+                   "profile": "profiles/magma/15.9/arm64-pc-on.profile", "sha256": "e" * 64,
+                   "configSha256": "f" * 64, "reorderedBuiltins": 2206}
+            bundles = self.release_bundles(Path(directory), pgo=pgo)
+            _, digests, report = bundle_pair(bundles, VERSION)
+            expected_notes = release_notes(VERSION, summary=report["summary"])
+            draft = self.release(digests, draft=True, body=expected_notes)
+            published = self.release(digests, draft=False, body=expected_notes)
             seen_notes = []
 
             def gh(repository, command, tag, *args):
@@ -545,32 +631,78 @@ class MagmaBundleTest(unittest.TestCase):
             self.assertIn("--draft", create)
             self.assertIn("--draft=false", edit)
             self.assertIn("--latest=false", create)
-            self.assertEqual(seen_notes, [release_notes(VERSION)] * 2)
+            self.assertEqual(seen_notes, [expected_notes] * 2)
             self.assertEqual([line.split("`", 1)[0].strip() for line in seen_notes[0].split("\n\n")[:3]],
                              ["**V8 版本**", "**支持的 ABI** Android", "**NDK/API** Android NDK"])
+            self.assertIn("Builtins PGO", seen_notes[0])
+            self.assertIn("2206", seen_notes[0])
+            self.assertIn("30,000,000", seen_notes[0])
+            self.assertIn(TURBOLEV_PATCH.as_posix(), seen_notes[0])
             self.assertNotIn("Actions", seen_notes[0])
 
-    def test_complete_release_is_reused_after_a_rebuild(self):
+    def test_publish_supports_release_revision_and_rejects_invalid_revision(self):
+        self.assertEqual(release_tag(VERSION), TAG)
+        self.assertEqual(release_tag(VERSION, "2"), f"{TAG}.2")
+        with TemporaryDirectory() as directory:
+            bundles = self.release_bundles(Path(directory))
+            with patch("publish_magma.find_release") as lookup:
+                with self.assertRaisesRegex(ValueError, "release_revision"):
+                    publish(REPOSITORY, VERSION, bundles, "d" * 40, revision="v2")
+                lookup.assert_not_called()
+
+            _, digests, report = bundle_pair(bundles, VERSION)
+            rev_tag = f"{TAG}.2"
+            expected_notes = release_notes(VERSION, revision="2", summary=report["summary"])
+            draft = self.release(digests, draft=True, body=expected_notes, tag=rev_tag)
+            published = self.release(digests, draft=False, body=expected_notes, tag=rev_tag)
+            with patch("publish_magma.gh_release") as cli, \
+                    patch("publish_magma.github", return_value=[]), patch("publish_magma.sleep"), \
+                    patch("publish_magma.find_release", side_effect=[None, None, draft, published]):
+                publish(REPOSITORY, VERSION, bundles, "d" * 40, revision="2")
+            create = cli.call_args_list[0].args
+            self.assertEqual(create[2], rev_tag)
+            self.assertIn(f"Magma V8 {VERSION} (rev 2)", create)
+            self.assertIn("修订 `2`", expected_notes)
+
+    def test_complete_release_is_reused_only_when_configuration_matches(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            original = self.release_bundles(root / "original", historical=True)
-            current = self.release_bundles(root / "current", mac_bytes=b"rebuilt macOS V8")
-            assets, digests, _ = bundle_pair(original, VERSION, published=True)
-            with self.assertRaisesRegex(ValueError, "standard Android ARM64 speed bundle"):
-                bundle_pair(original, VERSION)
-            _, rebuilt, _ = bundle_pair(current, VERSION)
+            pgo_on = {"requested": "auto", "status": "enabled", "enabled": True,
+                      "profile": "profiles/magma/15.9/arm64-pc-on.profile", "sha256": "e" * 64,
+                      "configSha256": "f" * 64, "reorderedBuiltins": 2206}
+            pgo_off = {"requested": "auto", "status": "missing", "enabled": False}
+            original = self.release_bundles(root / "original", pgo=pgo_on)
+            identical_rebuild = self.release_bundles(root / "rebuild", mac_bytes=b"rebuilt macOS V8", pgo=pgo_on)
+            assets, digests, orig_report = bundle_pair(original, VERSION)
+            _, rebuilt, _ = bundle_pair(identical_rebuild, VERSION)
             self.assertNotEqual(rebuilt, digests)
 
-            def gh(repository, command, tag, *args):
-                self.assertEqual((repository, command, tag), (REPOSITORY, "download", TAG))
-                destination = Path(args[args.index("--dir") + 1])
-                for name, path in assets.items():
-                    shutil.copyfile(path, destination / name)
+            def gh_copy(source_assets):
+                def _gh(repository, command, tag, *args):
+                    self.assertEqual((repository, command, tag), (REPOSITORY, "download", TAG))
+                    destination = Path(args[args.index("--dir") + 1])
+                    for name, path in source_assets.items():
+                        shutil.copyfile(path, destination / name)
+                return _gh
 
-            with patch("publish_magma.find_release", return_value=self.release(digests, draft=False)), \
-                    patch("publish_magma.gh_release", side_effect=gh) as cli:
-                publish(REPOSITORY, VERSION, current, "d" * 40)
+            orig_notes = release_notes(VERSION, summary=orig_report["summary"])
+            with patch("publish_magma.find_release", return_value=self.release(digests, draft=False, body=orig_notes)), \
+                    patch("publish_magma.gh_release", side_effect=gh_copy(assets)) as cli:
+                publish(REPOSITORY, VERSION, identical_rebuild, "d" * 40)
             cli.assert_called_once()
+
+            # A historical pre-hardening release or a release with a different PGO profile must NOT be silently reused.
+            historical = self.release_bundles(root / "historical", historical=True)
+            no_pgo = self.release_bundles(root / "no-pgo", pgo=pgo_off)
+            with self.assertRaisesRegex(ValueError, "standard Android ARM64 speed bundle"):
+                bundle_pair(historical, VERSION)
+            for label, stale_bundles in (("historical", historical), ("different-pgo", no_pgo)):
+                with self.subTest(label=label):
+                    stale_assets, stale_digests, _ = bundle_pair(stale_bundles, VERSION, published=True)
+                    with patch("publish_magma.find_release", return_value=self.release(stale_digests, draft=False)), \
+                            patch("publish_magma.gh_release", side_effect=gh_copy(stale_assets)):
+                        with self.assertRaisesRegex(ValueError, "release_revision=2"):
+                            publish(REPOSITORY, VERSION, identical_rebuild, "d" * 40)
 
 
 class ElfAlignmentTest(unittest.TestCase):

@@ -24,8 +24,11 @@ def profile_identity(version, pc):
     }
 
 
-def configuration_digest(arguments):
-    serialized = json.dumps({"args": arguments, "patches": source_patch_receipt()}, sort_keys=True)
+def configuration_digest(arguments, arm64_opt_mode="speed"):
+    serialized = json.dumps(
+        {"args": arguments, "patches": source_patch_receipt("android-arm64", arm64_opt_mode)},
+        sort_keys=True,
+    )
     return hashlib.sha256(serialized.encode()).hexdigest()
 
 
@@ -56,7 +59,7 @@ def discover_profile(root, version, pc, arm64_opt_mode, arguments, requested):
         return result("version-or-target-mismatch", profile=label)
     checks = metadata.get("configurations")
     verification = checks.get(arm64_opt_mode) if isinstance(checks, dict) else None
-    expected = configuration_digest(arguments)
+    expected = configuration_digest(arguments, arm64_opt_mode)
     if not isinstance(verification, dict) or verification.get("configSha256") != expected:
         return result("configuration-mismatch", profile=label)
     moved = verification.get("reorderedBuiltins")

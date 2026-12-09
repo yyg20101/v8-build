@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from magma_archive import write_tar_gz
 from magma_builtins_pgo import PGO_MODES
 from magma_config import ARM64_OPT_MODES, DEPOT_REPOSITORY, TARGETS, V8_REPOSITORY
-from magma_provenance import file_digest, write_json
+from magma_provenance import ANDROID_ARM64_SIZE_PATCH, file_digest, write_json
 from v8_version import VERSION
 
 
@@ -115,7 +115,8 @@ def extract_package(archive, directory, *, checksum_file=None):
 def assemble(packages, destination, pc, requested=None, arm64_opt_mode="speed", builtins_pgo="auto"):
     destination.mkdir()
     metadata, components, platforms, revisions, metrics = {}, {}, {}, [], {}
-    receipt, patches = None, None
+    receipt, shared_patches, patches_by_path = None, None, {}
+    size_patch = ANDROID_ARM64_SIZE_PATCH.as_posix()
     for package in packages:
         info = load_json(package / "BUILD_INFO.json")
         target = info["target"]
@@ -128,9 +129,19 @@ def assemble(packages, destination, pc, requested=None, arm64_opt_mode="speed", 
         if receipt is not None and receipt != locked:
             raise ValueError("All Magma targets must use one V8 source and DEPS lock")
         current_patches = info.get("sourcePatches", [])
-        if patches is not None and patches != current_patches:
-            raise ValueError("All Magma targets must use the same V8 source patches")
-        patches = current_patches
+        if any(entry["path"] == size_patch for entry in current_patches) and (
+            target != "android-arm64" or arm64_opt_mode != "size"
+        ):
+            raise ValueError(f"{target}: unexpected Android ARM64 size patch in {arm64_opt_mode} bundle")
+        common_patches = [entry for entry in current_patches if entry["path"] != size_patch]
+        if shared_patches is not None and shared_patches != common_patches:
+            raise ValueError("All Magma targets must use the same shared V8 source patches")
+        shared_patches = common_patches
+        for entry in current_patches:
+            previous = patches_by_path.get(entry["path"])
+            if previous is not None and previous != entry:
+                raise ValueError(f"Conflicting V8 source patch {entry['path']} across targets")
+            patches_by_path[entry["path"]] = entry
         receipt = locked
         link = load_json(package / "consumer-link.json")
         library = package / "lib/libv8_monolith.a"
@@ -187,6 +198,8 @@ def assemble(packages, destination, pc, requested=None, arm64_opt_mode="speed", 
         metadata[target] = {name: info[name] for name in (
             "clang", "gn", "ninja", "pointerCompression", "effectiveArgs", "compatibilityNotes",
         )}
+        if current_patches:
+            metadata[target]["sourcePatches"] = current_patches
         if target == "android-arm64":
             metadata[target].update({name: info[name] for name in ("arm64OptMode", "v8OptimizationFlag", "builtinsPgo")
                                      if name in info})
@@ -195,10 +208,21 @@ def assemble(packages, destination, pc, requested=None, arm64_opt_mode="speed", 
         arm64_opt_mode == "size" and "android-arm64" not in components
     ):
         raise ValueError("The target packages do not cover the requested Magma bundle")
+    patches = [patches_by_path[path] for path in sorted(patches_by_path)]
+    patch_lines = ""
+    if patches:
+        entries = "\n".join(
+            f"- {entry['path']} (sha256: {entry['sha256']}"
+            + (f", status: {entry['status']}" if "status" in entry else "")
+            + ")"
+            for entry in patches
+        )
+        patch_lines = f"Applied Magma source patches:\n{entries}\n"
     orig_notice = destination / NOTICE
     (orig_notice / "SOURCE.txt").write_text(
         f"V8 {receipt['sourceTag']}\n{receipt['sourceRepository']}\n"
         f"Revision {receipt['sourceRevision']}\n"
+        f"{patch_lines}"
         "The source-build bundle includes the upstream licenses for its linked third-party components.\n",
         encoding="utf-8",
     )

@@ -1,5 +1,5 @@
 name: Build V8 for Magma
-run-name: Magma V8 · ${{ inputs.version || 'locked' }} · PC ${{ inputs.pointer_compression }} · ARM64 ${{ inputs.arm64_opt_mode }} · PGO ${{ inputs.builtins_pgo }}
+run-name: Magma V8 · ${{ inputs.version || 'locked' }} · PC ${{ inputs.pointer_compression }} · ARM64 ${{ inputs.arm64_opt_mode }} · PGO ${{ inputs.builtins_pgo }}${{ inputs.release_revision != '' && format(' · r{0}', inputs.release_revision) || '' }}
 
 on:
   workflow_dispatch:
@@ -31,6 +31,10 @@ on:
         description: Automatically publish a complete, verified PC-on and PC-off pair
         type: boolean
         default: true
+      release_revision:
+        description: Optional revision suffix for the same V8 version (e.g. 2 -> v8-<ver>-magma.2)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -47,6 +51,7 @@ jobs:
       flavors: ${{ steps.resolve.outputs.flavors }}
       targets: ${{ steps.resolve.outputs.targets }}
       arm64_modes: ${{ steps.resolve.outputs.arm64_modes }}
+      release_revision: ${{ steps.resolve.outputs.release_revision }}
       full_matrix: ${{ steps.resolve.outputs.full_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -60,9 +65,11 @@ jobs:
           TARGETS: ${{ inputs.targets }}
           PC: ${{ inputs.pointer_compression }}
           ARM64_OPT_MODE: ${{ inputs.arm64_opt_mode }}
+          RELEASE_REVISION: ${{ inputs.release_revision }}
         run: |
           python3 scripts/magma_config.py plan --version "$VERSION" --targets "$TARGETS" \
-            --pointer-compression "$PC" --arm64-opt-mode "$ARM64_OPT_MODE"
+            --pointer-compression "$PC" --arm64-opt-mode "$ARM64_OPT_MODE" \
+            --release-revision "$RELEASE_REVISION"
 
   build:
     name: Build and test ${{ matrix.target }} · PC ${{ matrix.pc }}${{ matrix.target == 'android-arm64' && format(' · {0}', matrix.arm64_opt_mode) || '' }}
@@ -130,7 +137,8 @@ jobs:
             ${{ format('magma-build-{0}-{1}-{2}-{3}-{4}-{5}-{6}-{7}', runner.arch, matrix.target,
                 matrix.pc, matrix.arm64_opt_mode, inputs.builtins_pgo, steps.xcode.outputs.build, steps.pin.outputs.hash,
                 hashFiles('args/magma/*.gn', 'patches/magma/*.patch', 'scripts/magma_config.py',
-                          'scripts/magma_builtins_pgo.py', 'scripts/build-config.sh', 'scripts/build-v8.sh',
+                          'scripts/magma_provenance.py', 'scripts/magma_builtins_pgo.py',
+                          'scripts/build-config.sh', 'scripts/build-v8.sh',
                           'profiles/magma/**/*.profile', 'profiles/magma/**/*.lock.json')) }}
       - name: Restore C++ compiler cache
         id: compiler-cache
@@ -253,7 +261,7 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: v8-magma-release-${{ needs.plan.outputs.version }}
+      group: v8-magma-release-${{ needs.plan.outputs.version }}${{ needs.plan.outputs.release_revision != '' && format('-r{0}', needs.plan.outputs.release_revision) || '' }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -271,4 +279,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_REVISION: ${{ needs.plan.outputs.release_revision }}
         run: python3 scripts/publish_magma.py "$VERSION" bundles

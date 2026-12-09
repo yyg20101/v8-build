@@ -16,9 +16,11 @@ from v8_version import fetch
 LICENSE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT")
 TRANSLATION_UNITS = {".c", ".cc", ".cpp", ".m", ".mm", ".s", ".S", ".asm"}
 ROOT = Path(__file__).resolve().parents[1]
+ANDROID_ARM64_SIZE_PATCH = Path("patches/magma/android-arm64-size.patch")
+TURBOLEV_PATCH = Path("patches/magma/turbolev-no-cped.patch")
 PATCHES = (
-    Path("patches/magma/android-arm64-size.patch"),
-    Path("patches/magma/turbolev-no-cped.patch"),
+    ANDROID_ARM64_SIZE_PATCH,
+    TURBOLEV_PATCH,
 )
 
 
@@ -35,22 +37,73 @@ def output(*command, cwd=None):
     return subprocess.check_output(command, cwd=cwd, text=True).strip()
 
 
-def source_patch_receipt():
-    return [{"path": path.as_posix(), "sha256": file_digest(ROOT / path)} for path in PATCHES]
+def selected_patches(target=None, arm64_opt_mode="speed"):
+    patches = []
+    if arm64_opt_mode == "size" and (target is None or target == "android-arm64"):
+        patches.append(ANDROID_ARM64_SIZE_PATCH)
+    patches.append(TURBOLEV_PATCH)
+    return tuple(patches)
 
 
-def apply_source_patch(source):
-    subprocess.run(["git", "apply", "--index", *(ROOT / path for path in PATCHES)], cwd=source, check=True)
-    verify_source_patch(source)
+def turbolev_cped_fixed_upstream(source):
+    result = subprocess.run(
+        ["git", "show", "HEAD:src/compiler/turboshaft/turbolev-graph-builder.cc"],
+        cwd=source, text=True, capture_output=True,
+    )
+    if result.returncode != 0:
+        return False
+    match = re.search(
+        r"#ifdef\s+V8_ENABLE_CONTINUATION_PRESERVED_EMBEDDER_DATA\b(.*?)#endif\b",
+        result.stdout,
+        re.DOTALL,
+    )
+    if not match:
+        return False
+    _, sep, fallback = match.group(1).partition("#else")
+    return bool(sep) and (
+        "GetContinuationPreservedEmbedderData" in fallback
+        and "SetContinuationPreservedEmbedderData" in fallback
+    )
 
 
-def verify_source_patch(source):
+def active_patches(source, target=None, arm64_opt_mode="speed"):
+    fixed_turbolev = turbolev_cped_fixed_upstream(source)
+    return [
+        ROOT / path for path in selected_patches(target, arm64_opt_mode)
+        if not (path == TURBOLEV_PATCH and fixed_turbolev)
+    ]
+
+
+def source_patch_receipt(target=None, arm64_opt_mode="speed", *, source=None):
+    fixed_turbolev = source is not None and turbolev_cped_fixed_upstream(source)
+    receipt = []
+    for path in selected_patches(target, arm64_opt_mode):
+        entry = {"path": path.as_posix(), "sha256": file_digest(ROOT / path)}
+        if path == TURBOLEV_PATCH and fixed_turbolev:
+            entry["status"] = "fixed-upstream"
+        receipt.append(entry)
+    return receipt
+
+
+def apply_source_patch(source, target=None, arm64_opt_mode="speed"):
+    patches = active_patches(source, target, arm64_opt_mode)
+    if patches:
+        subprocess.run(["git", "apply", "--index", *patches], cwd=source, check=True)
+    verify_source_patch(source, target, arm64_opt_mode)
+
+
+def verify_source_patch(source, target=None, arm64_opt_mode="speed"):
     # Check both the index and worktree, including on a cached packaging retry.
-    patches = [ROOT / path for path in PATCHES]
-    subprocess.run(["git", "apply", "--reverse", "--check", "--index", *patches],
-                   cwd=source, check=True)
-    if (output("git", "diff", "HEAD", "--numstat", cwd=source).splitlines() !=
-            output("git", "apply", "--numstat", *patches, cwd=source).splitlines()):
+    patches = active_patches(source, target, arm64_opt_mode)
+    if patches:
+        subprocess.run(["git", "apply", "--reverse", "--check", "--index", *patches],
+                       cwd=source, check=True)
+        expected = output("git", "apply", "--numstat", *patches, cwd=source).splitlines()
+    else:
+        expected = []
+        if output("git", "diff", "--cached", "--numstat", cwd=source):
+            raise ValueError("The V8 checkout contains staged changes beyond the recorded Magma patches")
+    if output("git", "diff", "HEAD", "--numstat", cwd=source).splitlines() != expected:
         raise ValueError("The V8 checkout contains changes beyond the recorded Magma patches")
 
 

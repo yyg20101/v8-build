@@ -92,7 +92,7 @@ def generate(work, lock, pointer_compression, mode, destination, jobs):
     for checkout, revision in ((source, version.revision), (work / "depot_tools", version.depot_tools)):
         if output("git", "rev-parse", "HEAD", cwd=checkout) != revision:
             raise ValueError(f"Unexpected pinned source in {checkout.name}")
-    verify_source_patch(source)
+    verify_source_patch(source, "android-arm64", mode)
 
     gn = source / "buildtools/linux64/gn"
     ninja = source / "third_party/ninja/ninja"
@@ -168,7 +168,7 @@ def generate(work, lock, pointer_compression, mode, destination, jobs):
         "sha256": file_digest(output_path), "workloadSha256": file_digest(WORKLOAD),
         "trainingToolchain": TOOLCHAIN, "records": stats,
         "configurations": {mode: {
-            "androidSnapshot": "passed", "configSha256": configuration_digest(baseline),
+            "androidSnapshot": "passed", "configSha256": configuration_digest(baseline, mode),
             "reorderedBuiltins": reordered, "embeddedSha256": embedded_digest,
         }},
     }

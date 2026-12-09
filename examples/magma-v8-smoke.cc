@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -37,6 +38,21 @@ constexpr std::array<uint8_t, 39> kWasm = {
     3, 2, 1, 0,                                 // one function
     7, 10, 1, 6, 'a', 'n', 's', 'w', 'e', 'r', 0, 0,  // export answer
     10, 6, 1, 4, 0, 0x41, 42, 0x0b,             // i32.const 42
+};
+// Imports env.tick(i32) -> i32; exports run(n) summing env.tick(0..n-1) and lazy() -> 42.
+constexpr std::array<uint8_t, 102> kProductionWasm = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x0a, 0x02, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f,
+    0x02, 0x0c, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x04, 0x74, 0x69, 0x63, 0x6b, 0x00, 0x00,
+    0x03, 0x03, 0x02, 0x00, 0x01,
+    0x07, 0x0e, 0x02, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x01, 0x04, 0x6c, 0x61, 0x7a, 0x79, 0x00, 0x02,
+    0x0a, 0x2d, 0x02,
+    0x26, 0x01, 0x02, 0x7f, 0x02, 0x40, 0x03, 0x40,
+    0x20, 0x01, 0x20, 0x00, 0x48, 0x45, 0x0d, 0x01,
+    0x20, 0x02, 0x20, 0x01, 0x10, 0x00, 0x6a, 0x21, 0x02,
+    0x20, 0x01, 0x41, 0x01, 0x6a, 0x21, 0x01, 0x0c, 0x00,
+    0x0b, 0x0b, 0x20, 0x02, 0x0b,
+    0x04, 0x00, 0x41, 0x2a, 0x0b,
 };
 
 v8::Local<v8::String> String(v8::Isolate* isolate, const char* text) {
@@ -334,28 +350,209 @@ bool RunIsolate(v8::Platform* platform, MmapAllocator& allocator,
          Check(CheckNearHeapLimit(context), "near-heap-limit callback");
 }
 
-}  // namespace
+bool WaitForPromise(v8::Local<v8::Promise> promise, v8::Isolate* isolate,
+                    v8::Platform* platform) {
+  const auto deadline = std::chrono::steady_clock::now() + kDeadline;
+  while (promise->State() == v8::Promise::kPending &&
+         std::chrono::steady_clock::now() < deadline) {
+    bool ran_task = v8::platform::PumpMessageLoop(platform, isolate);
+    isolate->PerformMicrotaskCheckpoint();
+    if (!ran_task) std::this_thread::sleep_for(1ms);
+  }
+  return promise->State() == v8::Promise::kFulfilled;
+}
 
-// Export this entry point so Android's section GC retains the embedder path.
-extern "C" __attribute__((visibility("default"))) int magma_v8_smoke() {
-  v8::V8::SetFlagsFromString("--turbo-fast-api-calls --allow-natives-syntax "
-                            "--no-maglev --no-concurrent-recompilation "
-                            "--no-wasm-lazy-compilation --no-liftoff");
+bool CheckProductionMaglevAsync(v8::Local<v8::Context> context,
+                                v8::Platform* platform) {
+  auto* isolate = v8::Isolate::GetCurrent();
+  v8::Local<v8::Value> result;
+  if (!Run(context, R"js(
+    (async () => {
+      function hotKernel(x, seed) {
+        let acc = seed | 0;
+        for (let i = 0; i < 64; ++i) {
+          acc = (Math.imul(acc ^ (x + i), 31) + (i & 7)) | 0;
+        }
+        return acc;
+      }
+      async function asyncStep(index, seed) {
+        let value = await Promise.resolve((index + 1) & 255);
+        for (let i = 0; i < 8; ++i) value = hotKernel(value + i, seed ^ value);
+        return value;
+      }
+      let checksum = 17;
+      for (let round = 0; round < 600; ++round) {
+        checksum = await asyncStep(round, checksum);
+      }
+      let syncCheck = 0;
+      for (let i = 0; i < 8000; ++i) {
+        syncCheck = (syncCheck + hotKernel(i, syncCheck)) | 0;
+      }
+      return (checksum ^ syncCheck) !== 0;
+    })()
+  )js").ToLocal(&result) || !result->IsPromise()) {
+    return false;
+  }
+  auto promise = result.As<v8::Promise>();
+  return WaitForPromise(promise, isolate, platform) && promise->Result()->IsTrue();
+}
+
+bool CheckProductionWasmFastApi(v8::Local<v8::Context> context,
+                                v8::Platform* platform) {
+  auto* isolate = v8::Isolate::GetCurrent();
+  FastCalls calls{0, 0, isolate};
+  const auto fast = v8::CFunction::Make(FastAnswer);
+  auto function = v8::FunctionTemplate::New(
+      isolate, SlowAnswer, v8::External::New(isolate, &calls, kPointerTag),
+      {}, 1, v8::ConstructorBehavior::kThrow, v8::SideEffectType::kHasSideEffect,
+      &fast);
+  v8::Local<v8::Function> callback;
+  auto tick_name = String(isolate, "prodTick");
+  auto bytes_name = String(isolate, "prodWasmBytes");
+  auto buffer = v8::ArrayBuffer::New(isolate, kProductionWasm.size());
+  std::memcpy(buffer->GetBackingStore()->Data(), kProductionWasm.data(),
+              kProductionWasm.size());
+  auto view = v8::Uint8Array::New(buffer, 0, kProductionWasm.size());
+  if (!function->GetFunction(context).ToLocal(&callback) ||
+      !context->Global()->Set(context, tick_name, callback).FromMaybe(false) ||
+      !context->Global()->Set(context, bytes_name, view).FromMaybe(false)) {
+    return false;
+  }
+  constexpr int kWasmRounds = 60;
+  constexpr int kWasmLoop = 2000;
+  constexpr int kMaxJsRounds = 600;
+  constexpr int kMinJsRounds = 20;
+  constexpr int kJsLoop = 500;
+  v8::Local<v8::Value> result;
+  const bool setup = Run(context, R"js(
+    globalThis.prodInstance = new WebAssembly.Instance(
+      new WebAssembly.Module(prodWasmBytes), {env: {tick: prodTick}});
+    globalThis.prodJsHot = function(n) {
+      let sum = 0;
+      for (let i = 0; i < n; ++i) sum += prodTick(i);
+      return sum;
+    };
+    true;
+  )js").ToLocal(&result) && result->IsTrue();
+  bool passed = setup;
+  for (int round = 0; passed && round < kWasmRounds; ++round) {
+    passed = Run(context, "prodInstance.exports.run(2000)").ToLocal(&result) &&
+             result->Int32Value(context).FromMaybe(0) == (kWasmLoop * (kWasmLoop + 1)) / 2;
+    v8::platform::PumpMessageLoop(platform, isolate);
+  }
+  int js_rounds = 0;
+  for (; passed && js_rounds < kMaxJsRounds; ++js_rounds) {
+    passed = Run(context, "prodJsHot(500)").ToLocal(&result) &&
+             result->Int32Value(context).FromMaybe(0) == (kJsLoop * (kJsLoop + 1)) / 2;
+    v8::platform::PumpMessageLoop(platform, isolate);
+    if (calls.fast > 0 && js_rounds + 1 >= kMinJsRounds) {
+      ++js_rounds;
+      break;
+    }
+    if (calls.fast == 0 && (js_rounds & 15) == 15) {
+      std::this_thread::sleep_for(1ms);
+    }
+  }
+  if (passed) {
+    passed = Run(context, "prodInstance.exports.lazy()").ToLocal(&result) &&
+             result->Int32Value(context).FromMaybe(0) == 42;
+  }
+  const int expected_calls = kWasmRounds * kWasmLoop + js_rounds * kJsLoop;
+  passed = passed && calls.fast > 0 && (calls.fast + calls.slow) == expected_calls;
+  const bool cleaned =
+      context->Global()->Delete(context, tick_name).FromMaybe(false) &&
+      context->Global()->Delete(context, bytes_name).FromMaybe(false) &&
+      context->Global()->Delete(context, String(isolate, "prodInstance")).FromMaybe(false) &&
+      context->Global()->Delete(context, String(isolate, "prodJsHot")).FromMaybe(false);
+  return cleaned && passed;
+}
+
+bool CheckProductionStreamingWasm(v8::Local<v8::Context> context,
+                                  v8::Platform* platform) {
+  auto* isolate = v8::Isolate::GetCurrent();
+  WasmInput input{{}};
+  isolate->SetData(0, &input);
+  v8::Local<v8::Value> result;
+  if (!Run(context, "WebAssembly.compileStreaming(Promise.resolve(null))")
+           .ToLocal(&result) || !result->IsPromise()) {
+    isolate->SetData(0, nullptr);
+    return false;
+  }
+  auto promise = result.As<v8::Promise>();
+  const bool fulfilled = WaitForPromise(promise, isolate, platform);
+  isolate->SetData(0, nullptr);
+  if (!fulfilled || !promise->Result()->IsWasmModuleObject()) {
+    return false;
+  }
+  return context->Global()->Set(context, String(isolate, "prodStreamModule"),
+                                promise->Result())
+             .FromMaybe(false) &&
+         Run(context, "new WebAssembly.Instance(prodStreamModule).exports.answer()")
+             .ToLocal(&result) &&
+         result->Int32Value(context).FromMaybe(0) == 42;
+}
+
+bool RunProductionIsolate(v8::Platform* platform, MmapAllocator& allocator) {
+  v8::Isolate::CreateParams params;
+  params.array_buffer_allocator = &allocator;
+  params.constraints.set_max_old_generation_size_in_bytes(32 * 1024 * 1024);
+  auto dispose = [](v8::Isolate* isolate) { isolate->Dispose(); };
+  std::unique_ptr<v8::Isolate, decltype(dispose)> isolate(v8::Isolate::New(params));
+  isolate->SetWasmStreamingCallback(StreamWasm);
+  v8::Isolate::Scope isolate_scope(isolate.get());
+  v8::HandleScope handles(isolate.get());
+  auto context = v8::Context::New(isolate.get());
+  v8::Context::Scope context_scope(context);
+  return Check(CheckProductionMaglevAsync(context, platform),
+               "production Maglev/Turbolev async and Promise tier-up") &&
+         Check(CheckProductionWasmFastApi(context, platform),
+               "production Wasm lazy compilation and Fast API") &&
+         Check(CheckArrayBuffer(context, allocator),
+               "production mmap-backed ArrayBuffer") &&
+         Check(CheckProductionStreamingWasm(context, platform),
+               "production Liftoff streaming Wasm");
+}
+
+int RunMagmaSmoke(bool production_tiers) {
+  if (production_tiers) {
+    v8::V8::SetFlagsFromString("--wasm-lazy-compilation --wasm-fast-api");
+  } else {
+    v8::V8::SetFlagsFromString("--turbo-fast-api-calls --allow-natives-syntax "
+                               "--no-maglev --no-concurrent-recompilation "
+                               "--no-wasm-lazy-compilation --no-liftoff");
+  }
   auto platform = v8::platform::NewDefaultPlatform(2);
   v8::V8::InitializePlatform(platform.get());
   v8::V8::Initialize();
   MmapAllocator allocator;
-  v8::OwnedBuffer wasm;
-  CodeCache cache;
-  bool passed = RunIsolate(platform.get(), allocator, wasm, cache, false) &&
-                RunIsolate(platform.get(), allocator, wasm, cache, true);
+  bool passed = false;
+  if (production_tiers) {
+    passed = RunProductionIsolate(platform.get(), allocator);
+  } else {
+    v8::OwnedBuffer wasm;
+    CodeCache cache;
+    passed = RunIsolate(platform.get(), allocator, wasm, cache, false) &&
+             RunIsolate(platform.get(), allocator, wasm, cache, true);
+  }
   v8::V8::Dispose();
   v8::V8::DisposePlatform();
   return passed && Check(allocator.outstanding == 0, "mmap backing-store release") ? 0 : 1;
 }
 
+}  // namespace
+
+// Export this entry point so Android's section GC retains the embedder path.
+extern "C" __attribute__((visibility("default"))) int magma_v8_smoke() {
+  return RunMagmaSmoke(false);
+}
+
 #if defined(MAGMA_V8_SMOKE_MAIN)
-int main() {
-  return magma_v8_smoke();
+int main(int argc, char** argv) {
+  if (argc == 1) return magma_v8_smoke();
+  if (argc == 2 && std::strcmp(argv[1], "--production-tiers") == 0) {
+    return RunMagmaSmoke(true);
+  }
+  std::fprintf(stderr, "Usage: %s [--production-tiers]\n", argv[0]);
+  return 2;
 }
 #endif
