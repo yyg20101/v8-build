@@ -96,7 +96,7 @@ def main():
     plan = command.add_parser("plan")
     plan.add_argument("--version", default="15.9.128.62")
     plan.add_argument("--targets", default=DEFAULT_TARGETS)
-    plan.add_argument("--pointer-compression", choices=("true", "false", "both"), default="true")
+    plan.add_argument("--pointer-compression", choices=("true", "false", "both"), default="both")
     args = command.add_parser("args")
     args.add_argument("target", choices=TARGETS)
     args.add_argument("pointer_compression", choices=("0", "1"))
@@ -112,12 +112,14 @@ def main():
         validate_gn(options.args.read_text(), options.target, options.pointer_compression)
     else:
         builds, flavors = matrix(options.targets, options.pointer_compression)
+        targets = dict.fromkeys(build["target"] for build in builds)
         version = resolve(options.version)
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
             for name, value in {
                 "version": version.version, "lock": version.lock(), "ndk": NDK_VERSION,
                 "matrix": json.dumps({"include": builds}), "flavors": json.dumps(flavors),
-                "targets": ",".join(dict.fromkeys(build["target"] for build in builds)),
+                "targets": ",".join(targets),
+                "full_matrix": str(len(flavors) == 2 and targets.keys() == TARGETS.keys()).lower(),
             }.items():
                 print(f"{name}={value}", file=stream)
 

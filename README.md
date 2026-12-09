@@ -124,7 +124,7 @@ V8 单体静态库要求关闭组件构建模式并内嵌启动快照。沙箱�
 
 ## Magma SDK
 
-在 **Build V8 for Magma** 中选择官方版本、目标和 `pointer_compression`。选择 `both` 会为同一 V8 提交生成 `magma-pc-on` 与 `magma-pc-off`，共享一次 `armeabi-v7a` 构建。选择 `publish_release` 会发布独立的 `v8-<version>-magma` Release。[Magma 工作流](https://github.com/yyg20101/v8-build/actions/workflows/build-magma.yml)
+**Build V8 for Magma** 默认构建三个目标和两套指针压缩配置，共享一次 `armeabi-v7a` 构建。默认分支的两套完整 bundle 都通过验收后，工作流会将原归档及 SHA-256 文件自动发布到同一个 `v8-<version>-magma` Release。发布说明包含 V8 版本、支持的 ABI、NDK/API 和编译配置。同版本已发布并通过校验的完整文件继续复用。单目标、单配置或关闭 `publish_release` 的运行交付 Actions 工件。[Magma 工作流](https://github.com/yyg20101/v8-build/actions/workflows/build-magma.yml)
 
 Android 的消费链接使用 NDK `30.0.16248370` 和 API 24。CI 检查 `arm64-v8a` 的 16 KiB LOAD 与 RELRO 边界，以及 `armeabi-v7a` 的 4 KiB 边界。macOS Apple Silicon 使用 Xcode libc++ 链接并原生运行 JavaScript 和 WebAssembly 验证。消费端编译时定义 `V8_GN_HEADER`，将 `android/<abi>/include` 放在 `android/include` 之前。macOS 使用对应的 `macos/arm64/include` 与 `macos/include`。
 

@@ -96,8 +96,8 @@ def package_licenses(package, link):
     return by_path
 
 
-def extract_package(archive, directory):
-    checksum = (archive.parent / "SHA256SUMS").read_text().splitlines()
+def extract_package(archive, directory, *, checksum_file=None):
+    checksum = (checksum_file or archive.parent / "SHA256SUMS").read_text().splitlines()
     if checksum != [f"{file_digest(archive)}  {archive.name}"]:
         raise ValueError(f"Archive SHA-256 did not match: {archive}")
     name = archive.name.removesuffix(".tar.gz")
