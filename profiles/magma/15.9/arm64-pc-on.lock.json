@@ -2,26 +2,26 @@
   "configurations": {
     "speed": {
       "androidSnapshot": "passed",
-      "configSha256": "02c5302409c8a474ddd96da98dd4f7750d43a87635cbd136f4564dc163c4e0f2",
-      "embeddedSha256": "a93a6cff690cb3e7f736a6613e7cc7fd168f3b9502fcc764b1c6de22d4dd9b23",
+      "configSha256": "0bec0ec7637161688d2837dad276f1d2f3ca44732e81bc0ed413213c3aa494bb",
+      "embeddedSha256": "838c54627b2961eb3e6b701f6cf34586a18f621a98e32e45ad62b1da2f322452",
       "reorderedBuiltins": 2206
     }
   },
   "depotToolsRevision": "96a7c1418eedaa6bea333a8941e8a0078681b4d0",
   "pointerCompression": "on",
   "records": {
-    "block_count": 17693,
-    "block_hint": 115,
-    "builtin_count": 183,
-    "builtin_hash": 183
+    "block_count": 33470,
+    "block_hint": 562,
+    "builtin_count": 389,
+    "builtin_hash": 389
   },
   "schema": 1,
-  "sha256": "c0697ce9fd8502ce214a24908d20a17b4e6af99b51fb5938f1b155774b8e49a2",
+  "sha256": "0d4b54a91b262aafb252cc1615abbb2d2169c1312cb620642ad2a3b2c5af9edf",
   "target": "android-arm64",
   "trainingToolchain": "//build/toolchain/linux:clang_x64_v8_arm64",
   "v8Revision": "c56036f4a51d2378a3a386dfeca4bdfb2967b792",
   "v8Version": "15.9.128.62",
-  "workflowCommit": "384f5447ff0a8803649213ff3664840d4b32485f",
-  "workflowRun": "https://github.com/yyg20101/v8-build/actions/runs/48232886350",
-  "workloadSha256": "38ced58b51c3e3fad2a5e49216717125aeba850809e8abd154a34d594b3fbcc6"
+  "workflowCommit": "39612d56541c57df565e582691cd84e5865928c9",
+  "workflowRun": "https://github.com/yyg20101/v8-build/actions/runs/48245745741",
+  "workloadSha256": "2873c4bd26d13abcbe7fba74c73f1840dc194bac45618b576b540b2b9ea9b61c"
 }
