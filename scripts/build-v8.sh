@@ -143,26 +143,19 @@ fi
 if [[ "${V8_USE_SCCACHE:-0}" == 1 ]]; then
   printf '\ncc_wrapper = "sccache"\n' >> "$out/args.gn"
 fi
-v8_gn gen "$out" --fail-on-unused-args
+# V8's gc-info.cc checks CPPGC_ENABLE_OBJECT_SECTION_GCINFO before any
+# header is included. Keep the engine on its default command-line defines.
+python3 "$root/scripts/generate_v8_header.py" "$out" "$v8_gn"
+"$v8_gn" gen "$out" --fail-on-unused-args
 if [[ "$profile" == magma ]]; then
-  v8_gn args "$out" --list > "$out/args.full.txt"
+  "$v8_gn" args "$out" --list > "$out/args.full.txt"
   python3 "$root/scripts/magma_config.py" check "$target" "$pointer_compression" "$out/args.full.txt" \
     --arm64-opt-mode "$arm64_opt_mode" --pgo-receipt "$out/builtins-pgo.json"
   if [[ "$target" == android-arm64 ]]; then
-    v8_gn desc "$out" //:v8_base_without_compiler cflags > "$out/args.core-cflags.txt"
+    "$v8_gn" desc "$out" //:v8_base_without_compiler cflags > "$out/args.core-cflags.txt"
     python3 "$root/scripts/magma_config.py" check-optimization "$out/args.core-cflags.txt" "$arm64_opt_mode"
   fi
 fi
-
-# Generate the public ABI header separately. V8's gc-info.cc checks
-# CPPGC_ENABLE_OBJECT_SECTION_GCINFO before any header is included, so the
-# engine needs the default command-line defines for this configuration.
-header_out="out/sdk-$target"
-mkdir -p "$header_out"
-cp "$out/args.gn" "$header_out/args.gn"
-printf '\nv8_generate_external_defines_header = true\n' >> "$header_out/args.gn"
-v8_gn gen "$header_out" --fail-on-unused-args
-third_party/ninja/ninja -C "$header_out" gen_v8_gn
 
 if [[ "$profile" == magma && "$build_d8" != 1 ]]; then
   build_targets=(v8_monolith)

@@ -43,12 +43,10 @@ if [[ "$lock" != /* ]]; then
   lock="$PWD/$lock"
 fi
 
-v8_gn() {
-  case "$target" in
-    macos-*|ios-*) buildtools/mac/gn "$@" ;;
-    *) buildtools/linux64/gn "$@" ;;
-  esac
-}
+case "$target" in
+  macos-*|ios-*) v8_gn=buildtools/mac/gn ;;
+  *) v8_gn=buildtools/linux64/gn ;;
+esac
 read -r version v8_revision depot_tools_revision extra < "$lock"
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ||
       ! "$v8_revision" =~ ^[0-9a-f]{40}$ ||

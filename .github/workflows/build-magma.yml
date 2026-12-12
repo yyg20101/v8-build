@@ -138,7 +138,7 @@ jobs:
                 matrix.pc, matrix.arm64_opt_mode, inputs.builtins_pgo, steps.xcode.outputs.build, steps.pin.outputs.hash,
                 hashFiles('args/magma/*.gn', 'patches/magma/*.patch', 'scripts/magma_config.py',
                           'scripts/magma_provenance.py', 'scripts/magma_builtins_pgo.py',
-                          'scripts/build-config.sh', 'scripts/build-v8.sh',
+                          'scripts/build-config.sh', 'scripts/build-v8.sh', 'scripts/generate_v8_header.py',
                           'profiles/magma/**/*.profile', 'profiles/magma/**/*.lock.json')) }}
       - name: Restore C++ compiler cache
         id: compiler-cache

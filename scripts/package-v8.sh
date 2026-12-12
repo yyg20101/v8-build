@@ -60,7 +60,7 @@ if [[ "$target" != ios-* ]]; then
   cp -R third_party/libc++/src/include/. "$package/libcxx/include/"
   cp -R third_party/libc++abi/src/include/. "$package/libcxx/include/"
   cp buildtools/third_party/libc++/{__assertion_handler,__config_site} "$package/libcxx/include/"
-  v8_gn desc "$out" //:d8 defines |
+  "$v8_gn" desc "$out" //:d8 defines |
     sed -n 's/^[[:space:]]*_LIBCPP_/-D_LIBCPP_/p' > "$package/libcxx/defines.rsp"
   grep -q '^-D_LIBCPP_HARDENING_MODE=' "$package/libcxx/defines.rsp"
   cxx_flags=(-nostdinc++ -nostdlib++ @libcxx/defines.rsp -isystem libcxx/include)

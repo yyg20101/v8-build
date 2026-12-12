@@ -107,7 +107,8 @@ jobs:
             ${{ inputs.compiled_cache ||
               format('v8-{0}-{1}-{2}-{3}-{4}-{5}', runner.os, runner.arch, inputs.target,
                 steps.xcode.outputs.build, steps.pin.outputs.hash,
-                hashFiles(steps.pin.outputs.args, 'scripts/build-v8.sh', 'scripts/build-config.sh')) }}
+                hashFiles(steps.pin.outputs.args, 'scripts/build-v8.sh', 'scripts/build-config.sh',
+                          'scripts/generate_v8_header.py')) }}
 
       - name: Check the requested compiled cache
         if: inputs.compiled_cache && steps.compiled.outputs.cache-hit != 'true'
@@ -234,7 +235,8 @@ jobs:
             ${{ inputs.compiled_cache ||
               format('v8-Windows-{0}-{1}-{2}-{3}-{4}', runner.arch, inputs.target,
                 steps.sdk.outputs.toolchain, steps.pin.outputs.hash,
-                hashFiles('args/windows.gn', 'scripts/build_windows.py', 'scripts/install-windows-sdk.ps1')) }}
+                hashFiles('args/windows.gn', 'scripts/build_windows.py', 'scripts/install-windows-sdk.ps1',
+                          'scripts/generate_v8_header.py')) }}
 
       - name: Check the requested compiled cache
         if: inputs.compiled_cache && steps.compiled.outputs.cache-hit != 'true'

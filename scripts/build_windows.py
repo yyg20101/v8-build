@@ -8,6 +8,8 @@ import sys
 import time
 from pathlib import Path
 
+from generate_v8_header import generate_header
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {"windows-x64": "x64", "windows-arm64": "arm64", "windows-x86": "x86"}
@@ -85,17 +87,12 @@ def build(work):
     if os.environ.get("V8_USE_SCCACHE") == "1":
         args += 'cc_wrapper = "sccache"\n'
     out = Path("out") / target
-    headers = Path("out") / f"sdk-{target}"
     gn = v8 / "buildtools/win/gn.exe"
     ninja = v8 / "third_party/ninja/ninja.exe"
-    for directory, config in (
-        (out, args),
-        (headers, args + "\nv8_generate_external_defines_header = true\n"),
-    ):
-        (v8 / directory).mkdir(parents=True, exist_ok=True)
-        (v8 / directory / "args.gn").write_text(config, encoding="utf-8", newline="\n")
-        run([gn, "gen", directory, "--fail-on-unused-args"], cwd=v8)
-    run([ninja, "-C", headers, "gen_v8_gn"], cwd=v8)
+    (v8 / out).mkdir(parents=True, exist_ok=True)
+    (v8 / out / "args.gn").write_text(args, encoding="utf-8", newline="\n")
+    generate_header(v8, out, gn, ninja)
+    run([gn, "gen", out, "--fail-on-unused-args"], cwd=v8)
     run([ninja, "-C", out, "-j", "4", "-d", "keeprsp", "d8", "v8_monolith"], cwd=v8)
 
 
